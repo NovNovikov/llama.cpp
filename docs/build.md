@@ -205,6 +205,18 @@ performance matters, try following the split build used in our release workflow
 is built with clang (`cmake/arm64-windows-llvm.cmake`) and the CUDA backend with MSVC
 (`cmake/arm64-windows-msvc-cuda.cmake`), and the artifacts are merged afterwards.
 
+### CUDA host memory on Windows
+
+On Windows, CUDA host buffers are limited to half of physical system memory per process by default. Allocations that would exceed the limit fall back to ordinary CPU memory. This limit applies to CUDA host buffers, not to other pinned or locked allocations. `--load-mode mlock` separately locks model memory and can still put substantial pressure on the system.
+
+Set `GGML_CUDA_HOST_LIMIT_MIB` before starting the program to override the limit in MiB. For example, in PowerShell:
+
+```powershell
+$env:GGML_CUDA_HOST_LIMIT_MIB = '98304' # 96 GiB
+```
+
+Larger limits can improve transfer speed but leave less memory available to Windows and other programs. Set the value to `0` to use ordinary CPU memory for CUDA host buffers. `GGML_CUDA_NO_PINNED=1` also disables those allocations. On non-Windows systems the default remains unlimited unless the limit is explicitly set.
+
 ### Non-Native Builds
 
 By default llama.cpp will be built for the hardware that is connected to the system at that time.

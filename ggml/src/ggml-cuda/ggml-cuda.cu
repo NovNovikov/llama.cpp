@@ -1,3 +1,10 @@
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #include "ggml-cuda.h"
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
@@ -1552,12 +1559,54 @@ static bool ggml_backend_buft_is_cuda_host(ggml_backend_buffer_type_t buft) {
     return buft->iface.get_name == ggml_backend_cuda_host_buffer_type_name;
 }
 
+static std::mutex ggml_cuda_host_limit_mutex;
+static size_t ggml_cuda_host_allocated = 0;
+
+static size_t ggml_cuda_host_limit() {
+    static const size_t limit = [] {
+        size_t default_limit = SIZE_MAX;
+#ifdef _WIN32
+        // Leave room for the OS, applications, and pageable model buffers.
+        MEMORYSTATUSEX memory = {};
+        memory.dwLength = sizeof(memory);
+        default_limit = GlobalMemoryStatusEx(&memory) ? size_t(memory.ullTotalPhys / 2) : size_t(4) * 1024 * 1024 * 1024;
+#endif
+        const char * value = getenv("GGML_CUDA_HOST_LIMIT_MIB");
+        if (value == nullptr) {
+            return default_limit;
+        }
+        char * end = nullptr;
+        const unsigned long long mib = std::strtoull(value, &end, 10);
+        if (end == value || *end != '\0' || value[0] == '-' || mib > SIZE_MAX / (1024 * 1024)) {
+            GGML_LOG_WARN("%s: invalid GGML_CUDA_HOST_LIMIT_MIB, using the default limit\n", __func__);
+            return default_limit;
+        }
+        return size_t(mib) * 1024 * 1024;
+    }();
+    return limit;
+}
+
 static void ggml_backend_cuda_host_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     CUDA_CHECK(cudaFreeHost(buffer->context));
+    std::lock_guard<std::mutex> lock(ggml_cuda_host_limit_mutex);
+    GGML_ASSERT(buffer->size <= ggml_cuda_host_allocated);
+    ggml_cuda_host_allocated -= buffer->size;
 }
 
 static void * ggml_cuda_host_malloc(size_t size) {
     if (ggml_cuda_pinned_memory_disabled()) {
+        return nullptr;
+    }
+
+    std::lock_guard<std::mutex> lock(ggml_cuda_host_limit_mutex);
+    const size_t limit = ggml_cuda_host_limit();
+    if (size > limit || ggml_cuda_host_allocated > limit - size) {
+        static bool reported = false;
+        if (!reported) {
+            GGML_LOG_INFO("%s: pinned host limit reached (%.2f / %.2f GiB); using pageable memory\n", __func__,
+                    ggml_cuda_host_allocated / 1073741824.0, limit / 1073741824.0);
+            reported = true;
+        }
         return nullptr;
     }
 
@@ -1571,6 +1620,7 @@ static void * ggml_cuda_host_malloc(size_t size) {
         return nullptr;
     }
 
+    ggml_cuda_host_allocated += size;
     return ptr;
 }
 
