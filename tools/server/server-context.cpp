@@ -2845,6 +2845,10 @@ private:
 
     common_params params_base;
 
+#if defined(_WIN32)
+    std::chrono::steady_clock::time_point last_embedding_memory_log{};
+#endif
+
     // note: keep these alive - they determine the lifetime of the model, context, etc.
     common_init_result_ptr llama_init;
 
@@ -5216,7 +5220,12 @@ private:
             slot.callback_on_release = [this](int id_slot) {
                 queue_tasks.pop_deferred_task(id_slot);
 #if defined(_WIN32)
-                server_log_runtime_memory_usage("after-request", ctx_tgt, ctx_dft);
+                const auto now = std::chrono::steady_clock::now();
+                if (!params_base.embedding || last_embedding_memory_log == std::chrono::steady_clock::time_point{} ||
+                        now - last_embedding_memory_log >= std::chrono::seconds(1)) {
+                    server_log_runtime_memory_usage("after-request", ctx_tgt, ctx_dft);
+                    last_embedding_memory_log = now;
+                }
 #endif
             };
 
