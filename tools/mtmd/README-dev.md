@@ -35,6 +35,7 @@ Rules of thumb:
 - A model declares its runtime needs (e.g. `max_nodes`, `flash_attn_auto`) in `load_hparams`, the subcontext applies them
 - Models must outlive their subcontexts, `mtmd_context` declares `models` first for that reason
 - Backends are owned by each subcontext for now; they will move to `mtmd_context` so that subcontexts can share them
+- Models having both audio and vision encoders must have different arch names (projector types), postfixed by `a` and `v`. See Gemma 4 as an example (`gemma4a` / `gemma4v`)
 
 ## Pipeline
 
