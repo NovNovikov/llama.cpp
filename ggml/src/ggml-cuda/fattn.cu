@@ -10,6 +10,9 @@
 #include "fattn.cuh"
 #include "fattn-banded.cuh"
 
+#include <cstdlib>
+#include <cstring>
+
 template <int ncols1>
 __launch_bounds__(FATTN_KQ_STRIDE/2, 1)
 static __global__ void flash_attn_mask_to_KV_max(
@@ -1098,6 +1101,24 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
             (K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16) && K->type != GGML_TYPE_F32 && V->type != GGML_TYPE_F32 &&
             Q->ne[1] == 1 && logit_softcap == 0.0f && ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) != nullptr;
         if (vec_rows) {
+            // Restrict the measured Muse preference to its single-device RTX 4090-class
+            // decode shape. The existing VEC and MMA fallbacks remain unchanged.
+            if (cc == GGML_CUDA_CC_ADA_LOVELACE && gqa_opt_applies && !bias_indexed && !dst->src[4] &&
+                    Q->type == GGML_TYPE_F32 && Q->ne[0] == 128 && K->ne[0] == 128 && V->ne[0] == 128 &&
+                    Q->ne[2] == 32 && K->ne[2] == 2 && V->ne[2] == 2 &&
+                    Q->ne[3] == 1 && K->ne[3] == 1 && V->ne[3] == 1 &&
+                    K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0 &&
+                    ggml_cuda_info().device_count == 1 && ggml_cuda_info().devices[device].nsm == 128 &&
+                    ggml_flash_attn_ext_get_kv_rows_prefer_mma(dst)) {
+                // Both allocator sizing and launch use this immutable process policy.
+                static const bool use_vec = [] {
+                    const char * mode = std::getenv("GGML_CUDA_MUSE_KV_ROWS");
+                    return mode && std::strcmp(mode, "vec") == 0;
+                }();
+                if (!use_vec) {
+                    return BEST_FATTN_KERNEL_MMA_F16;
+                }
+            }
             return BEST_FATTN_KERNEL_VEC;
         }
         return Q->ne[0] != 40 && Q->ne[0] != 72 ? BEST_FATTN_KERNEL_MMA_F16 : BEST_FATTN_KERNEL_NONE;

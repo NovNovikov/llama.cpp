@@ -5802,6 +5802,19 @@ void ggml_flash_attn_ext_set_n_kv_max(
     ggml_set_op_params_i32(a, 4, n_kv_max);
 }
 
+// Ordinary FLASH_ATTN_EXT only: banded attention uses the same parameter words differently.
+enum { GGML_FLASH_ATTN_EXT_KV_ROWS_PREFER_MMA = 5 };
+
+void ggml_flash_attn_ext_set_kv_rows_prefer_mma(struct ggml_tensor * a) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT && a->src[5]);
+    ggml_set_op_params_i32(a, GGML_FLASH_ATTN_EXT_KV_ROWS_PREFER_MMA, 1);
+}
+
+bool ggml_flash_attn_ext_get_kv_rows_prefer_mma(const struct ggml_tensor * a) {
+    return a->op == GGML_OP_FLASH_ATTN_EXT && a->src[5] &&
+        ggml_get_op_params_i32(a, GGML_FLASH_ATTN_EXT_KV_ROWS_PREFER_MMA) == 1;
+}
+
 void ggml_flash_attn_ext_set_sinks(
         struct ggml_tensor * a,
         struct ggml_tensor * sinks) {

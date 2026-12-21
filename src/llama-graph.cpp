@@ -3384,6 +3384,12 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         if (kv_rows) {
             cur = ggml_flash_attn_ext_rows(ctx0, q, k, v, kq_mask, kv_rows, kq_scale, hparams.f_max_alibi_bias,
                                            hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
+            // This Muse Glimmer 1.5 configuration was measured with a 128 Ki-token cache.
+            // Keep the hint invariant across reservation and subsequent context growth.
+            if (model.arch == LLM_ARCH_MUSE_GLIMMER && hparams.n_layer() == 52 && hparams.n_embd == 6656 &&
+                    cparams.n_ctx == 131072 && cparams.n_seq_max == 1 && cparams.causal_attn && !cparams.training) {
+                ggml_flash_attn_ext_set_kv_rows_prefer_mma(cur);
+            }
         } else {
             cur = ggml_flash_attn_ext(ctx0, q, k, v, kq_mask, kq_scale, hparams.f_max_alibi_bias,
                                       hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);

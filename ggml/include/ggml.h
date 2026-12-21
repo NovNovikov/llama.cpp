@@ -2387,6 +2387,10 @@ extern "C" {
             struct ggml_tensor * a,
             int32_t              n_kv_max);
 
+    // Advisory dispatch preference for supported CUDA K/V-row attention. Other backends may ignore it.
+    GGML_API void ggml_flash_attn_ext_set_kv_rows_prefer_mma(struct ggml_tensor * a);
+    GGML_API bool ggml_flash_attn_ext_get_kv_rows_prefer_mma(const struct ggml_tensor * a);
+
     GGML_API void ggml_flash_attn_ext_set_sinks(
             struct ggml_tensor * a,
             struct ggml_tensor * sinks);
