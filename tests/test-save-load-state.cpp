@@ -11,26 +11,9 @@
 #include <string>
 #include <vector>
 
-struct llama_batch_ptr {
-    llama_batch batch;
-
-    llama_batch_ptr(int32_t n_tokens, int32_t embd, int32_t n_seq_max)
-        : batch{llama_batch_init(n_tokens, embd, n_seq_max)} {}
-
-    ~llama_batch_ptr() { llama_batch_free(batch); }
-
-    llama_batch_ptr(const llama_batch_ptr &) = delete;
-    llama_batch_ptr & operator=(const llama_batch_ptr &) = delete;
-    llama_batch_ptr(llama_batch_ptr &&) = default;
-    llama_batch_ptr & operator=(llama_batch_ptr &&) = default;
-
-    llama_batch & get() { return batch; }
-    const llama_batch & get() const { return batch; }
-};
-
 static llama_tokens generate_tokens(llama_context * ctx, llama_sampler * smpl, int & n_past, int32_t n_predict, llama_seq_id seq_id) {
     llama_tokens result;
-    llama_batch_ptr batch(1, 0, 1);
+    common_batch batch(ctx);
 
     for (int i = 0; i < n_predict; i++) {
         auto next_token = llama_sampler_sample(smpl, ctx, -1);
@@ -38,10 +21,10 @@ static llama_tokens generate_tokens(llama_context * ctx, llama_sampler * smpl, i
         LOG("%d ", next_token);
         result.push_back(next_token);
 
-        common_batch_clear(batch.get());
-        common_batch_add(batch.get(), next_token, n_past, {seq_id}, true);
+        batch.clear();
+        batch.add(next_token, n_past, seq_id, true);
 
-        if (llama_decode(ctx, batch.get())) {
+        if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
             LOG_ERR("\n%s: failed to evaluate\n", __func__);
             return {};
         }
@@ -83,7 +66,6 @@ static llama_tokens test_baseline(struct llama_model * model, const struct commo
     return result;
 }
 
-
 // Test 2: sequence removal isolation
 // - decode the same prefix into two sequences
 // - remove sequence 0
@@ -107,12 +89,12 @@ static bool test_seq_rm_isolated(
 
     const size_t n_tokens = tokens.size() < 128 ? tokens.size() : 128;
     for (llama_seq_id seq_id = 0; seq_id < 2; ++seq_id) {
-        llama_batch_ptr batch(n_tokens, 0, 1);
+        common_batch batch(ctx.get());
         for (size_t i = 0; i < n_tokens; ++i) {
-            common_batch_add(batch.get(), tokens[i], i, { seq_id }, i == n_tokens - 1);
+            batch.add(tokens[i], i, seq_id, i == n_tokens - 1);
         }
 
-        if (llama_decode(ctx.get(), batch.get())) {
+        if (llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
             LOG_ERR("%s: failed to decode prompt for sequence %d\n", __func__, seq_id);
             return false;
         }
@@ -159,7 +141,6 @@ static bool test_seq_rm_isolated(
     LOG("PASS\n");
     return true;
 }
-
 
 // Test 3: state load
 // - create a new context
@@ -209,7 +190,6 @@ static bool test_state_load(struct llama_model * model, const struct common_para
     LOG("\nPASS\n");
     return true;
 }
-
 
 // Test 4: seq copy (host)
 // - create a multi-seq context
@@ -282,7 +262,6 @@ static bool test_seq_cp_host(struct llama_model * model, const struct common_par
     return true;
 }
 
-
 // Test 5: seq copy (device)
 // - create a multi-seq context
 // - load state from file
@@ -354,7 +333,6 @@ static bool test_seq_cp_device(struct llama_model * model, const struct common_p
     return true;
 }
 
-
 // Test 6/7: seq copy (scatter)
 // - decode the same prefix on two sequences, interleaving seq 0 cells between the seq 1 cells
 // - save the seq 1 state, free the interleaved seq 0 cells, and restore via the given io path
@@ -372,9 +350,9 @@ static bool test_seq_cp_scatter(struct llama_model * model, const struct common_
     const uint32_t flags = on_device ? LLAMA_STATE_SEQ_FLAGS_ON_DEVICE : LLAMA_STATE_SEQ_FLAGS_NONE;
 
     auto decode_one = [&](llama_token tok, int pos, llama_seq_id seq) {
-        llama_batch_ptr batch(1, 0, 1);
-        common_batch_add(batch.get(), tok, pos, { seq }, true);
-        return llama_decode(ctx.get(), batch.get()) == 0;
+        common_batch batch(ctx.get());
+        batch.add(tok, pos, seq, true);
+        return llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0;
     };
 
     // seq 0 cells 0,1,4 interleave the seq 1 cells 2,3,5
@@ -448,7 +426,6 @@ static bool test_seq_cp_scatter(struct llama_model * model, const struct common_
     return true;
 }
 
-
 // Test 8: state blob round-trip
 // compares blobs rather than generated text: a partially restored cell still decodes to plausible tokens
 static bool test_state_roundtrip(struct llama_model * model, const struct common_params & params, const llama_tokens & tokens) {
@@ -506,7 +483,6 @@ static bool test_state_roundtrip(struct llama_model * model, const struct common
     LOG("\nPASS\n");
     return true;
 }
-
 
 // Run the full save/load test suite (tests 1-8) for a single model.
 // Returns true if all tests pass, false otherwise.
@@ -594,7 +570,6 @@ static bool run_save_load_tests_for_model(const std::string & model_path, const 
 
     return true;
 }
-
 
 int main(int argc, char ** argv) {
     std::setlocale(LC_NUMERIC, "C");

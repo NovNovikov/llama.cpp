@@ -1,4 +1,6 @@
 #include "common.cuh"
+#include "common-context.cuh"
+#include "common-reduce.cuh"
 #include "fattn-banded.cuh"
 #include "fattn.cuh"
 
@@ -67,12 +69,13 @@ static __global__ void flash_attn_ext_banded_f32(
         uint64_t p_nb1,
         uint64_t i_nb0,
         uint64_t i_nb1) {
-    constexpr int values_per_lane = D / WARP_SIZE;
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int values_per_lane = D / warp_size;
     static_assert(D == 64 || D == 128, "banded FA supports head dimensions 64 and 128");
-    static_assert(D % WARP_SIZE == 0, "head dimension must be divisible by warp size");
+    static_assert(D % warp_size == 0, "head dimension must be divisible by warp size");
 
-    const int lane = threadIdx.x % WARP_SIZE;
-    const int warp = threadIdx.x / WARP_SIZE;
+    const int lane = threadIdx.x % warp_size;
+    const int warp = threadIdx.x / warp_size;
     const int64_t iq = int64_t(blockIdx.x) * WARPS_PER_BLOCK + warp;
     const int64_t ih = blockIdx.y;
     const int64_t ib = blockIdx.z;
@@ -88,7 +91,7 @@ static __global__ void flash_attn_ext_banded_f32(
     float out[values_per_lane];
 #pragma unroll
     for (int j = 0; j < values_per_lane; ++j) {
-        const int d = lane + j*WARP_SIZE;
+        const int d = lane + j*warp_size;
         q_reg[j] = *(const float *)(q_row + uint64_t(d)*sizeof(float));
         out[j] = 0.0f;
     }
@@ -102,10 +105,10 @@ static __global__ void flash_attn_ext_banded_f32(
         float dot = 0.0f;
 #pragma unroll
         for (int j = 0; j < values_per_lane; ++j) {
-            const int d = lane + j*WARP_SIZE;
+            const int d = lane + j*warp_size;
             dot += q_reg[j] * fattn_banded_load(k_row + uint64_t(d)*k_nb0, type_k);
         }
-        dot = warp_reduce_sum(dot);
+        dot = warp_reduce_sum<warp_size>(dot);
 
         float score = dot * scale;
         int64_t rel_dist = iq + q_offset - ik;
@@ -116,14 +119,14 @@ static __global__ void flash_attn_ext_banded_f32(
         float rel_bias = 0.0f;
         if (rel_dist >= 0 && rel_dist < rel_extent) {
             if (rel_proj) {
-                if (lane < rel_ne0) {
+                for (int64_t d = lane; d < rel_ne0; d += warp_size) {
                     const char * rel_value = rel +
-                        uint64_t(lane)*r_nb0 + uint64_t(ih)*r_nb1 +
+                        uint64_t(d)*r_nb0 + uint64_t(ih)*r_nb1 +
                         uint64_t(iq)*r_nb2 + uint64_t(ib % rel_ne3)*r_nb3;
-                    const char * proj_value = rel_proj + uint64_t(lane)*p_nb0 + uint64_t(rel_dist)*p_nb1;
-                    rel_bias = *(const float *) rel_value * *(const float *) proj_value;
+                    const char * proj_value = rel_proj + uint64_t(d)*p_nb0 + uint64_t(rel_dist)*p_nb1;
+                    rel_bias += *(const float *) rel_value * *(const float *) proj_value;
                 }
-                rel_bias = warp_reduce_sum(rel_bias);
+                rel_bias = warp_reduce_sum<warp_size>(rel_bias);
             } else if (lane == 0) {
                 const char * rel_value = rel +
                     uint64_t(rel_dist)*r_nb0 + uint64_t(ih)*r_nb1 +
@@ -140,7 +143,7 @@ static __global__ void flash_attn_ext_banded_f32(
                 score += __half2float(*(const half *) mask_value);
             }
         }
-        score = __shfl_sync(0xffffffff, score, 0, WARP_SIZE);
+        score = ggml_cuda_shfl(score, 0, warp_size);
 
         if (score == -INFINITY) {
             continue;
@@ -158,7 +161,7 @@ static __global__ void flash_attn_ext_banded_f32(
         const char * v_row = v + uint64_t(ik)*v_nb1 + uint64_t(ih_kv)*v_nb2 + uint64_t(ib)*v_nb3;
 #pragma unroll
         for (int j = 0; j < values_per_lane; ++j) {
-            const int d = lane + j*WARP_SIZE;
+            const int d = lane + j*warp_size;
             const float vv = fattn_banded_load(v_row + uint64_t(d)*v_nb0, type_v);
             out[j] = out[j]*old_scale + vv*value_scale;
         }
@@ -169,7 +172,7 @@ static __global__ void flash_attn_ext_banded_f32(
     float * dst_row = dst + ((ib*n_q + iq)*n_head_q + ih)*D;
 #pragma unroll
     for (int j = 0; j < values_per_lane; ++j) {
-        const int d = lane + j*WARP_SIZE;
+        const int d = lane + j*warp_size;
         dst_row[d] = out[j]*inv_sum;
     }
 }
@@ -231,6 +234,7 @@ bool ggml_cuda_flash_attn_ext_banded_supported(int device, const ggml_tensor * d
         return false;
     }
     return !m || (m->type == GGML_TYPE_F16 && ggml_is_contiguous(m) &&
+        m->ne[0] >= k->ne[1] && m->ne[1] >= q->ne[1] &&
         q->ne[2] % m->ne[2] == 0 && q->ne[3] % m->ne[3] == 0);
 #endif
 }
@@ -246,12 +250,7 @@ void ggml_cuda_flash_attn_ext_banded(ggml_backend_cuda_context & ctx, ggml_tenso
     const ggml_tensor * rel_proj = dst->src[6];
     const ggml_tensor * rel_indices = dst->src[7];
 
-    // route F16/BF16 K/V to the MMA kernel; keep this FP32 kernel for mixed types and strided rel
-    if (k->type != GGML_TYPE_F32 && v->type != GGML_TYPE_F32 &&
-        rel->type == GGML_TYPE_F32 && ggml_is_contiguous(rel) &&
-        (!rel_proj || (rel->ne[0] <= 16 && q->ne[3] == 1)) &&
-        // MMA ABI indexes rel by Q's batch: a singleton rel batch must take the stride-aware fallback
-        rel->ne[3] == q->ne[3] && rel->ne[0] <= (1 << 20)) {
+    if (ggml_cuda_flash_attn_ext_banded_uses_mma(ctx.device, dst)) {
         ggml_cuda_flash_attn_ext(ctx, dst);
         return;
     }
@@ -263,7 +262,7 @@ void ggml_cuda_flash_attn_ext_banded(ggml_backend_cuda_context & ctx, ggml_tenso
 
     constexpr int warps_per_block = 4;
     const dim3 blocks((q->ne[1] + warps_per_block - 1) / warps_per_block, q->ne[2], q->ne[3]);
-    const dim3 threads(warps_per_block * WARP_SIZE, 1, 1);
+    const dim3 threads(warps_per_block * ggml_cuda_info().devices[ctx.device].warp_size, 1, 1);
     cudaStream_t stream = ctx.stream();
 
 #define LAUNCH_BANDED(D) \

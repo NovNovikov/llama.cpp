@@ -161,7 +161,7 @@ if (NOT WIN32)
         NAME test-tokenizers-ggml-vocabs
         LABEL behavior
         WORKING_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}
-        ARGS https://huggingface.co/ggml-org/vocabs ${PROJECT_SOURCE_DIR}/models/ggml-vocabs
+        ARGS https://huggingface.co/ggml-org-dev/vocabs ${PROJECT_SOURCE_DIR}/models/ggml-vocabs
     )
 endif()
 
@@ -183,13 +183,15 @@ llama_build(${LLAMA_CONTEXT_TEST_SRC})
 
 if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # these tests are disabled on Windows because they use internal functions not exported with LLAMA_API (when building with shared libraries)
-    llama_build_and_test(test-unicode.cpp  LABEL behavior  LINK llama)
+    llama_build_and_test(test-unicode.cpp  LABEL behavior  LINK llama  ARGS ${PROJECT_SOURCE_DIR}/tests/pre-tokenizer)
     llama_build_and_test(test-sampling.cpp  LABEL behavior  LINK llama)
     llama_build_and_test(test-reasoning-budget.cpp  LABEL behavior)
     llama_build_and_test(test-grammar-parser.cpp  LABEL behavior  LINK llama)
     llama_build_and_test(test-grammar-integration.cpp  LABEL behavior)
     llama_build_and_test(test-llama-grammar.cpp  LABEL behavior  LINK llama)
     llama_build_and_test(test-batch-alloc.cpp  LABEL behavior  LINK llama)
+    llama_build_and_test(test-kv-cache.cpp LABEL behavior)
+    target_include_directories(test-kv-cache PRIVATE ${PROJECT_SOURCE_DIR}/src)
     llama_build_and_test(test-chat.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
     target_include_directories(test-chat PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-chat PRIVATE server-context)
@@ -226,6 +228,20 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # llama_build_and_test(test-double-float.cpp) # SLOW
 
     set(MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models/")
+    set(QWEN_HIDDEN_ROW_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-qwen35-hidden-models")
+    file(MAKE_DIRECTORY "${QWEN_HIDDEN_ROW_MODEL_DIR}")
+    llama_test(test-llama-archs NAME test-generate-qwen35-hidden-models LABEL "main behavior"
+        ARGS -a "^(qwen35|qwen35moe)$" -s 7 --include-qwen35-mtp -o "${QWEN_HIDDEN_ROW_MODEL_DIR}")
+    set_tests_properties(test-generate-qwen35-hidden-models PROPERTIES FIXTURES_SETUP generate-qwen35-hidden)
+    llama_build(test-qwen35-hidden-rows.cpp LINK llama)
+    foreach(qwen_fixture qwen35-dense qwen35moe-moe)
+        llama_test(test-qwen35-hidden-rows NAME test-qwen35-hidden-rows-${qwen_fixture}
+            LABEL "main behavior" ARGS "${QWEN_HIDDEN_ROW_MODEL_DIR}/${qwen_fixture}.gguf")
+        set_tests_properties(test-qwen35-hidden-rows-${qwen_fixture} PROPERTIES FIXTURES_REQUIRED generate-qwen35-hidden)
+        llama_test(test-qwen35-hidden-rows NAME test-qwen35-hidden-rows-${qwen_fixture}-mtp
+            LABEL "main behavior" ARGS "${QWEN_HIDDEN_ROW_MODEL_DIR}/${qwen_fixture}-mtp.gguf" mtp)
+        set_tests_properties(test-qwen35-hidden-rows-${qwen_fixture}-mtp PROPERTIES FIXTURES_REQUIRED generate-qwen35-hidden)
+    endforeach()
     llama_build(test-recurrent-state-rollback.cpp)
     llama_build(test-save-load-state.cpp)
 
@@ -297,6 +313,16 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
 endif()
 
 llama_build(test-llama-archs.cpp)
+
+if (LLAMA_BUILD_TOOLS AND LLAMA_BUILD_SERVER AND NOT CMAKE_CROSSCOMPILING)
+    find_package(Python3 3.10 QUIET COMPONENTS Interpreter)
+    if (Python3_Interpreter_FOUND)
+        add_test(NAME test-dspark-wire COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/test-dspark-wire.py" --server "$<TARGET_FILE:llama-server>")
+        set_tests_properties(test-dspark-wire PROPERTIES LABELS "model;behavior;server" SKIP_RETURN_CODE 77)
+    endif()
+endif()
+
 if (GGML_CPU AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
     llama_build(test-fp8.cpp)
     set(FP8_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models-fp8")
@@ -306,7 +332,15 @@ if (GGML_CPU AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
     set_tests_properties(test-generate-fp8-models PROPERTIES FIXTURES_SETUP fp8-models)
     llama_test(test-fp8 NAME test-fp8-requantize LABEL "main behavior backend"
         ARGS --models "${FP8_MODEL_DIR}")
+    set(FP8_KV_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models-fp8-kv")
+    file(MAKE_DIRECTORY "${FP8_KV_MODEL_DIR}")
+    llama_test(test-llama-archs NAME test-generate-fp8-kv-models LABEL "main behavior backend"
+        ARGS -a "^(llama|gemma3)$" -s 1 -o "${FP8_KV_MODEL_DIR}")
+    set_tests_properties(test-generate-fp8-kv-models PROPERTIES FIXTURES_SETUP fp8-kv-models)
+    llama_test(test-fp8 NAME test-fp8-kv LABEL "main behavior backend"
+        ARGS --models "${FP8_KV_MODEL_DIR}" --kv)
     set_tests_properties(test-fp8-requantize PROPERTIES FIXTURES_REQUIRED fp8-models)
+    set_tests_properties(test-fp8-kv PROPERTIES FIXTURES_REQUIRED fp8-kv-models)
 endif()
 
 set(MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models/")
@@ -365,6 +399,12 @@ llama_test_cmd(python3
     WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
     ARGS -m unittest discover -s tests -p test_conversion_fp8.py -v
 )
+llama_test_cmd(python3
+    NAME test-kv-cache-scales
+    LABEL "python behavior"
+    WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+    ARGS -m unittest discover -s tests -p test_kv_cache_scales.py -v
+)
 llama_build_and_test(test-json-schema.cpp  LABEL behavior)
 llama_build_and_test(test-chat-auto-parser.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
 llama_build_and_test(test-chat-template.cpp  LABEL behavior)
@@ -384,15 +424,16 @@ llama_build_and_test(
 )
 
 if (NOT ${CMAKE_SYSTEM_PROCESSOR} MATCHES "s390x")
-    set(MODEL_NAME "tinyllamas/stories15M-q4_0.gguf")
+    set(MODEL_NAME "stories15M-q4_0.gguf")
     set(MODEL_HASH "SHA256=66967fbece6dbe97886593fdbb73589584927e29119ec31f08090732d1861739")
 else()
-    set(MODEL_NAME "tinyllamas/stories15M-be.Q4_0.gguf")
+    set(MODEL_NAME "stories15M-be.Q4_0.gguf")
     set(MODEL_HASH "SHA256=9aec857937849d976f30397e97eb1cabb53eb9dcb1ce4611ba8247fb5f44c65d")
 endif()
 set(MODEL_DEST "${CMAKE_BINARY_DIR}/${MODEL_NAME}")
 
 add_test(NAME test-download-model COMMAND ${CMAKE_COMMAND}
+    -DREPO=ggml-org-dev/stories15M
     -DDEST=${MODEL_DEST}
     -DNAME=${MODEL_NAME}
     -DHASH=${MODEL_HASH}
@@ -408,6 +449,7 @@ llama_build_and_test(test-thread-safety.cpp  LABEL "main backend"  ARGS -m "${MO
 set_tests_properties(test-thread-safety PROPERTIES FIXTURES_REQUIRED test-download-model)
 
 llama_build_and_test(test-arg-parser.cpp  LABEL behavior)
+llama_build_and_test(test-quantize-target.cpp  LABEL quantize  LINK llama)
 llama_build_and_test(test-model-resolution.cpp  LABEL behavior)
 # the test serves its repos from an httplib server, and the library links it privately
 target_link_libraries(test-model-resolution PRIVATE cpp-httplib)
@@ -430,17 +472,32 @@ add_executable(test-flash-attn-generic-hash test-flash-attn-generic-hash.cpp)
 target_link_libraries(test-flash-attn-generic-hash PRIVATE ggml)
 add_test(NAME test-flash-attn-generic-hash COMMAND test-flash-attn-generic-hash)
 
-# the tensor API kernels come from a separate metallib - check they produce correct results
-# ref: https://github.com/ggml-org/llama.cpp/issues/27473
-if (GGML_METAL AND NOT GGML_METAL_EMBED_LIBRARY)
-    llama_test(test-backend-ops NAME test-backend-ops-metallib-tensor
-               ARGS test -b MTL0 -o MUL_MAT -p type_a=q6_K)
-    set_tests_properties(test-backend-ops-metallib-tensor PROPERTIES ENVIRONMENT GGML_METAL_TENSOR_ENABLE=1)
-endif()
-# TODO: make this test (and others) not link `libllama` as it is not needed [TAG_TESTS_LLAMA_LINK]
-llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
+set(LLAMA_TEST_NAME test-backend-ops)
+llama_build(test-backend-ops/main.cpp
+            test-backend-ops/common.cpp
+            test-backend-ops/gemm.cpp
+            test-backend-ops/conv.cpp
+            test-backend-ops/attention.cpp
+            test-backend-ops/recurrent.cpp
+            test-backend-ops/fusion.cpp
+            test-backend-ops/other.cpp
+            test-backend-ops/example.cpp
+            LINK ggml Threads::Threads)
+# every test case must be registered from the file of its group
+llama_test(test-backend-ops NAME test-backend-ops-groups ARGS --check-groups)
+unset(LLAMA_TEST_NAME)
+llama_build(test-backend-allreduce.cpp LINK ggml)
 
-llama_build_and_test(test-backend-tensor.cpp LINK ggml)
+# MoE cache internal ops and compute buffer borrowing
+llama_build_and_test(test-moe-cache-ops.cpp)
+
+if (GGML_CPU)
+    llama_build_and_test(test-fork-moe-cache.cpp LINK ggml)
+    set_tests_properties(test-fork-moe-cache PROPERTIES ENVIRONMENT "GGML_CPU_DISABLE_FUSION=0")
+endif()
+
+llama_build_and_test(test-sleep.cpp LINK ggml)
+llama_build_and_test(test-backend-sched.cpp LINK ggml)
 
 if (BUILD_SHARED_LIBS)
     llama_build_and_test(test-llama-mmap.cpp ${PROJECT_SOURCE_DIR}/src/llama-impl.cpp ${PROJECT_SOURCE_DIR}/src/llama-mmap.cpp LABEL behavior)
@@ -454,8 +511,8 @@ llama_build_and_test(test-model-load-cancel.cpp LABEL "model behavior")
 llama_build_and_test(test-autorelease.cpp       LABEL "model behavior")
 llama_build_and_test(test-backend-sampler.cpp   LABEL "model behavior backend")
 
-llama_build_and_test(test-dsv4-rollback.cpp LABEL "model" ARGS -m "${MODEL_DEST}")
-set_tests_properties(test-dsv4-rollback PROPERTIES FIXTURES_REQUIRED test-download-model)
+llama_build_and_test(test-dsv4-rollback.cpp LABEL "model" ARGS -m "${MODEL_DIR}/deepseek4-moe.gguf")
+set_tests_properties(test-dsv4-rollback PROPERTIES FIXTURES_REQUIRED generate-models)
 if (APPLE)
     llama_build(test-rset-release.cpp)
     llama_build_and_test(test-host-buffer-release.cpp LINK ggml)
@@ -475,7 +532,9 @@ endif()
 # libmtmd
 llama_build_and_test(test-mtmd-c-api.c  LABEL behavior  LINK mtmd)
 
-llama_build_and_test(test-mtmd-impl.cpp  LABEL behavior  LINK mtmd)
+llama_build_and_test(test-mtmd-impl.cpp  LABEL behavior  LINK mtmd llama-common)
+
+llama_build_and_test(test-mtmd-model.cpp  LABEL "behavior backend"  LINK mtmd)
 
 # GGUF model data fetcher library for tests that need real model metadata
 # Only compile when cpp-httplib has SSL support (CPPHTTPLIB_OPENSSL_SUPPORT)
@@ -504,11 +563,10 @@ add_executable(${TEST_TARGET} test-c.c)
 target_link_libraries(${TEST_TARGET} PRIVATE llama)
 
 if (NOT LLAMA_USE_SYSTEM_GGML)
-    # Needs non-public ggml-impl.h
+    # Need non-public ggml{,-backend}-impl.h
     llama_build_and_test(test-gguf.cpp  LABEL behavior  LINK ggml)
-
-    # Needs non-public ggml{,-backend}-impl.h
     llama_build_and_test(test-alloc.cpp  LABEL "behavior backend"  LINK ggml)
+    llama_build_and_test(test-backend-tensor.cpp LINK ggml)
 endif()
 
 llama_build(test-export-graph-ops.cpp)

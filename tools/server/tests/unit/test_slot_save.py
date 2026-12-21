@@ -79,6 +79,41 @@ def test_slot_save_restore():
     assert res.body["timings"]["prompt_n"] == 1
 
 
+@pytest.mark.fresh_server
+def test_slot_restore_with_checkpoints_disabled(monkeypatch):
+    monkeypatch.setenv("LLAMA_ARG_CTX_CHECKPOINTS", "0")
+    server.start()
+    tokens = [3 + i % 50 for i in range(128)]
+
+    def complete(prompt):
+        result = server.make_request("POST", "/completion", data={
+            "prompt": prompt,
+            "cache_prompt": True,
+            "id_slot": 0,
+            "n_predict": 1,
+        })
+        assert result.status_code == 200
+        return result.body["timings"]
+
+    assert complete(tokens)["prompt_n"] == len(tokens)
+    filename = {"filename": "no-checkpoints.bin"}
+    saved = server.make_request("POST", "/slots/0?action=save", data=filename)
+    assert saved.status_code == 200
+    assert saved.body["n_saved"] == len(tokens)
+
+    erased = server.make_request("POST", "/slots/0?action=erase")
+    assert erased.status_code == 200
+    assert erased.body["n_erased"] == len(tokens)
+
+    restored = server.make_request("POST", "/slots/0?action=restore", data=filename)
+    assert restored.status_code == 200
+    assert restored.body["n_restored"] == len(tokens)
+    assert restored.body["n_read"] == saved.body["n_written"]
+    timings = complete(tokens + [53, 54])
+    assert timings["cache_n"] == len(tokens)
+    assert timings["prompt_n"] == 2
+
+
 def test_slot_restore_legacy_token_list():
     global server
     server.start()
@@ -217,8 +252,8 @@ def test_slot_erase():
 # Erase remains gated on the slot's content.
 #
 
-IMG_URL_CAT = "https://huggingface.co/ggml-org/tinygemma3-GGUF/resolve/main/test/91_cat.png"
-IMG_URL_TRUCK = "https://huggingface.co/ggml-org/tinygemma3-GGUF/resolve/main/test/11_truck.png"
+IMG_URL_CAT = "https://huggingface.co/ggml-org-dev/tinygemma3-GGUF/resolve/main/test/91_cat.png"
+IMG_URL_TRUCK = "https://huggingface.co/ggml-org-dev/tinygemma3-GGUF/resolve/main/test/11_truck.png"
 
 
 def _get_img_base64(url: str) -> str:
@@ -785,7 +820,7 @@ def test_slot_restore_damaged_checkpoint_appendix(swa_server, damage):
 @pytest.mark.parametrize("ctkd_restore", ["f16", "q8_0"])
 def test_slot_restore_checkpoints_draft_kv_type_change(swa_server, ctkd_restore):
     server = swa_server
-    server.model_draft_hf_repo = "ggml-org/tinygemma3-GGUF:Q8_0"  # same file as the target, already in the HF cache
+    server.model_draft_hf_repo = "ggml-org-dev/tinygemma3-GGUF:Q8_0"  # same file as the target, already in the HF cache
     server.spec_type = "draft-simple"
     server.ctkd = "f16"
     server.start()

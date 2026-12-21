@@ -274,7 +274,7 @@ llama_model_solar_open2::graph::graph(const llama_model & model, const llm_graph
             Qcur = ggml_l2_norm(ctx0, Qcur, eps_norm);
             Kcur = ggml_l2_norm(ctx0, Kcur, eps_norm);
 
-            auto attn_out = build_delta_net(Qcur, Kcur, Vcur, g1, beta, state, il);
+            auto attn_out = build_delta_net(Qcur, Kcur, Vcur, g1, beta, state);
 
             ggml_tensor * output    = ggml_cont(ctx0, attn_out.first);
             ggml_tensor * new_state = attn_out.second;
@@ -316,7 +316,7 @@ llama_model_solar_open2::graph::graph(const llama_model & model, const llm_graph
 
             // wo passed as null so the gate can be applied before o_proj
             ggml_tensor * attn_out = build_attn(inp_attn_kv,
-                    nullptr, nullptr, nullptr,
+                    nullptr, nullptr,
                     Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
             cb(attn_out, "attn_out", il);
 
@@ -361,9 +361,9 @@ llama_model_solar_open2::graph::graph(const llama_model & model, const llm_graph
             cb(moe_out, "ffn_moe_out", il);
 
             ggml_tensor * ffn_shexp = build_ffn(cur,
-                    layer.ffn_up_shexp,   NULL, NULL,
-                    layer.ffn_gate_shexp, NULL, NULL,
-                    layer.ffn_down_shexp, NULL, NULL,
+                    layer.ffn_up_shexp,   NULL,
+                    layer.ffn_gate_shexp, NULL,
+                    layer.ffn_down_shexp, NULL,
                     NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
             cb(ffn_shexp, "ffn_shexp", il);
 

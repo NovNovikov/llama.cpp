@@ -1609,7 +1609,8 @@ static void * moe_cache_session_create(
 
             cudaDeviceProp properties;
             ggml_cuda_set_device(logical);
-            cudaError_t error = cudaGetDeviceProperties(&properties, logical);
+            // CUDA runtime device ordinals are physical, unlike backend context IDs.
+            cudaError_t error = cudaGetDeviceProperties(&properties, physical);
             if (error != cudaSuccess) {
                 (void)cudaGetLastError();
                 MOE_CACHE_LOG("[moe-cache] CUDA%d skipped: device query failed\n", physical);
@@ -2541,7 +2542,7 @@ static int moe_cache_dispatch_internal(
     }
     if (ok) {
         quantize_row_q8_1_cuda(
-                device.d_act, nullptr, device.d_act_q8, (ggml_type)wtype,
+                device.d_act, GGML_TYPE_F32, device.d_act_q8,
                 n_in, n_in, (int64_t)activation_rows * n_in,
                 (int64_t)activation_rows * n_in, padded_n_in,
                 activation_rows, 1, 1, device.compute_stream);
