@@ -7735,6 +7735,82 @@ private:
         return false;
     }
 
+    // Called on the inference thread, outside any yielded compute. The
+    // rendered view stays intact for post_decode (its result indices matter).
+    // Only discard unsubmitted rows of a cancelled independent sequence.
+    void cancel_decode_slots(int32_t first_unsubmitted) {
+        if (spec) {
+            // Unverified drafts and their indices have separate rollback rules.
+            return;
+        }
+
+        const auto cancelled = queue_tasks.take_decode_cancellations([this](int id) {
+            for (const auto & slot : slots) {
+                if (!slot.is_processing() || slot.task->id != id || slot.task->is_parent() ||
+                    slot.task->is_child() || slot.audio_stream || slot.rt || slot.task->n_tokens_shared != 0) {
+                    continue;
+                }
+                switch (slot.task->type) {
+                    case SERVER_TASK_TYPE_COMPLETION:
+                    case SERVER_TASK_TYPE_EMBEDDING:
+                    case SERVER_TASK_TYPE_RERANK:
+                    case SERVER_TASK_TYPE_DECISION:
+                        return true;
+                    default:
+                        return false;
+                }
+            }
+            return false;
+        });
+        if (cancelled.empty()) {
+            return;
+        }
+
+        // llama_process can return after queuing work, especially for a
+        // prompt-only view. The KV must not be modified until that work ends.
+        llama_synchronize(ctx_tgt);
+        std::unordered_set<int32_t> dropped;
+        for (auto & slot : slots) {
+            if (!slot.is_processing() || !cancelled.count(slot.task->id)) {
+                continue;
+            }
+            SLT_DBG(slot, "%s", "cancellation applied before output/next decode\n");
+            dropped.insert(slot.id);
+            // pre_decode may already have staged more prompt tokens than were
+            // computed. Never retain their logical prompt or private logits.
+            if (!slot.task->is_stateless()) {
+                slot.prompt_clear();
+            }
+            slot.release();
+        }
+
+        if (first_unsubmitted == batch.size()) {
+            return;
+        }
+
+        std::vector<int32_t> remap(batch.size() - first_unsubmitted, -1);
+        int32_t write = first_unsubmitted;
+        for (int32_t read = first_unsubmitted; read < batch.size(); ++read) {
+            if (dropped.count(batch.tokens[read].id_slot)) {
+                continue;
+            }
+            remap[read - first_unsubmitted] = write;
+            if (write != read) {
+                batch.tokens[write] = batch.tokens[read];
+            }
+            ++write;
+        }
+        // Embedded rows, if any, still refer to the unchanged backing vector.
+        batch.tokens.resize(write);
+        for (auto & slot : slots) {
+            if (slot.is_processing() && slot.i_batch >= first_unsubmitted) {
+                const auto old = size_t(slot.i_batch - first_unsubmitted);
+                GGML_ASSERT(old < remap.size() && remap[old] >= 0);
+                slot.i_batch = remap[old];
+            }
+        }
+    }
+
     void update_slots() {
 #ifdef DEBUG_TIMINGS
         static int64_t t_prev = 0;
@@ -7828,6 +7904,10 @@ private:
         int32_t off_next = 0;
         int32_t n_batch = llama_n_batch(ctx_tgt);
         for (int32_t off = 0; off < batch.size(); off = off_next) {
+            cancel_decode_slots(off);
+            if (off >= batch.size()) {
+                break;
+            }
             const int32_t n_tokens = std::min(n_batch, batch.size() - off);
             try {
                 scoped_timer t(t_decode, n_decode);
@@ -7857,6 +7937,7 @@ private:
 
             try {
                 scoped_timer t(t_post_decode, n_post_decode);
+                cancel_decode_slots(off_next);
                 post_decode(n_tokens, off);
             } catch (const std::exception & e) {
                 SRV_ERR("post_decode() failed: %s\n", e.what());

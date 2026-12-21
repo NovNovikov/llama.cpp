@@ -2,6 +2,7 @@
 
 #include "server-task.h"
 
+#include <atomic>
 #include <condition_variable>
 #include <deque>
 #include <exception>
@@ -30,6 +31,7 @@ private:
 
     std::mutex mutex_tasks;
     std::condition_variable condition_tasks;
+    std::atomic<bool> decode_cancel_check{false};
 
     // used by yield_to_queue, all fields are guarded by mutex_tasks
     struct worker_t {
@@ -114,6 +116,10 @@ public:
     //
     // tasks declined by callback_new_task are put back in the queue once this returns
     void yield_to_queue(std::function<void()> && work);
+
+    // Only the inference thread, between decode views. Take cancellations
+    // for slots it can release at this boundary, leaving other tasks alone.
+    std::unordered_set<int> take_decode_cancellations(const std::function<bool(int)> & eligible);
 
     // for metrics
     size_t queue_tasks_deferred_size() {

@@ -32,6 +32,7 @@ int server_queue::post(server_task && task, bool front) {
     // if this is cancel task make sure to clean up pending tasks
     if (task.type == SERVER_TASK_TYPE_CANCEL) {
         cleanup_pending_task(task.id_target);
+        decode_cancel_check.store(true, std::memory_order_release);
     }
     const int  task_id     = task.id;
     const bool reset_timer = task_resets_idle_timer(task.type);
@@ -58,6 +59,7 @@ int server_queue::post(std::vector<server_task> && tasks, bool front) {
         // if this is cancel task make sure to clean up pending tasks
         if (task.type == SERVER_TASK_TYPE_CANCEL) {
             cleanup_pending_task(task.id_target);
+            decode_cancel_check.store(true, std::memory_order_release);
         }
         reset_timer |= task_resets_idle_timer(task.type);
         QUE_DBG("new task, id = %d/%d, front = %d\n", task.id, (int) tasks.size(), front);
@@ -251,7 +253,28 @@ void server_queue::yield_to_queue(std::function<void()> && work) {
             return !worker.busy;
         });
 
-        // put the declined tasks back, keeping their order
+        // A task can be popped by the worker before HTTP cancellation, but
+        // put on the declined list only after post(CANCEL) tried to find it.
+        // Reconcile under the same lock before restoring declined requests.
+        if (!queue_tasks_unhandled.empty()) {
+            std::unordered_set<int> cancelled;
+            for (const auto * pending : { &queue_tasks, &queue_tasks_unhandled }) {
+                for (const auto & task : *pending) {
+                    if (task.type == SERVER_TASK_TYPE_CANCEL) {
+                        cancelled.insert(task.id_target);
+                    }
+                }
+            }
+            if (!cancelled.empty()) {
+                queue_tasks_unhandled.erase(
+                    std::remove_if(queue_tasks_unhandled.begin(), queue_tasks_unhandled.end(), [&](const auto & task) {
+                        return task.type != SERVER_TASK_TYPE_CANCEL && cancelled.count(task.id);
+                    }),
+                    queue_tasks_unhandled.end());
+            }
+        }
+
+        // put the remaining declined tasks back, keeping their order
         while (!queue_tasks_unhandled.empty()) {
             queue_tasks.push_front(std::move(queue_tasks_unhandled.back()));
             queue_tasks_unhandled.pop_back();
@@ -384,6 +407,27 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
     }
 
     worker_stop();
+}
+
+std::unordered_set<int> server_queue::take_decode_cancellations(const std::function<bool(int)> & eligible) {
+    std::unordered_set<int> cancelled;
+    if (!decode_cancel_check.load(std::memory_order_acquire)) {
+        return cancelled;
+    }
+
+    std::unique_lock<std::mutex> lock(mutex_tasks);
+    GGML_ASSERT(!worker.busy);
+    decode_cancel_check.store(false, std::memory_order_relaxed);
+    queue_tasks.erase(
+        std::remove_if(queue_tasks.begin(), queue_tasks.end(), [&](const auto & task) {
+            if (task.type != SERVER_TASK_TYPE_CANCEL || !eligible(task.id_target)) {
+                return false;
+            }
+            cancelled.insert(task.id_target);
+            return true;
+        }),
+        queue_tasks.end());
+    return cancelled;
 }
 
 void server_queue::cleanup_pending_task(int id_target) {
