@@ -22,6 +22,8 @@
 #include <cmath>
 #include <algorithm>
 #include <array>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <numeric>
 #include <random>
@@ -4707,8 +4709,38 @@ ggml_tensor * llm_graph_context::build_attn(
 
     GGML_ASSERT(attn_mask.rows == nullptr);
     ggml_tensor * bias_idxs = is_swa ? inp->self_rel_pos_swa : inp->self_rel_pos;
+    ggml_tensor * mask = attn_mask.raw;
 
-    return build_attn_iswa_impl(*this, inp_attn, wo, wo_b, q_cur, k_cur, v_cur, attn_mask.raw, nullptr,
+    // Diagnostic A/B for Muse: keep the current graph, but restore the old per-head F16
+    // Flash Attention mask for single-token decode only. Prompt batches, looped Inkling,
+    // quantized K/V storage and sliding-window visibility are unchanged.
+    static const bool dense_decode_bias = [] {
+        const char * value = std::getenv("LLAMA_INKLING2_DENSE_BIAS_DECODE");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    if (dense_decode_bias && model.arch == LLM_ARCH_INKLING2 && cparams.flash_attn &&
+            n_tokens == 1 && mask->ne[3] == 1 && bias && bias_idxs) {
+        static const bool logged = [] {
+            std::fprintf(stderr, "inkling2: diagnostic dense F16 decode mask active\n");
+            return true;
+        }();
+        GGML_UNUSED(logged);
+
+        GGML_ASSERT(mask->type == GGML_TYPE_F16 && mask->ne[0] == bias_idxs->ne[0]);
+        GGML_ASSERT(bias->ne[1] == q_cur->ne[1] && bias_idxs->ne[1] == 1);
+
+        // Gather [distance, head, token] in the same order as the legacy graph.
+        ggml_tensor * table = ggml_cont(ctx0, ggml_permute(ctx0, bias, 1, 0, 2, 3));
+        ggml_tensor * dense = ggml_get_rows(ctx0, table, bias_idxs);
+        dense = ggml_reshape_4d(ctx0, dense, q_cur->ne[1], bias_idxs->ne[0], 1, 1);
+        dense = ggml_cont(ctx0, ggml_permute(ctx0, dense, 2, 0, 1, 3));
+        mask = ggml_cast(ctx0, ggml_add(ctx0, dense, ggml_cast(ctx0, mask, GGML_TYPE_F32)), GGML_TYPE_F16);
+        cb(mask, "inkling2_dense_decode_mask", il);
+        bias = nullptr;
+        bias_idxs = nullptr;
+    }
+
+    return build_attn_iswa_impl(*this, inp_attn, wo, wo_b, q_cur, k_cur, v_cur, mask, nullptr,
             sinks, nullptr, kq_scale, il, bias, bias_idxs);
 }
 
