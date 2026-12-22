@@ -28,7 +28,11 @@ struct server_prompt {
     // TODO: slot files do not store it
     std::vector<common_adapter_lora_info> lora;
 
+    // Shifted KV no longer represents a cold evaluation of the apparent token prefix.
+    bool disk_prefix_valid = true;
+
     void clear() {
+        disk_prefix_valid = true;
         tokens.clear();
         checkpoints.clear();
     }
@@ -42,6 +46,7 @@ struct server_prompt {
             tokens.clone(),
             checkpoints,
             lora,
+            disk_prefix_valid,
         };
     }
 

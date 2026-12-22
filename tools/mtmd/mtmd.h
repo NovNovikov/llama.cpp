@@ -306,6 +306,8 @@ DEPRECATED(MTMD_API size_t mtmd_image_tokens_get_nx(const mtmd_image_tokens * im
 DEPRECATED(MTMD_API size_t mtmd_image_tokens_get_ny(const mtmd_image_tokens * image_tokens),
            "use mtmd_image_tokens_get_decoder_pos() instead");
 
+MTMD_API void mtmd_image_tokens_get_grid(const mtmd_image_tokens * image_tokens, uint32_t * nx, uint32_t * ny);
+
 struct mtmd_decoder_pos {
     uint32_t t;
     uint32_t x;

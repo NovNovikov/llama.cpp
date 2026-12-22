@@ -72,6 +72,11 @@ public:
 
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0)       override;
+    bool state_can_restore_range() const override {
+        return llama_memory_hybrid::state_can_restore_range() &&
+               (!mem_idx || mem_idx->state_can_restore_range());
+    }
+    void state_write_range(llama_io_write_i & io, llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_state_seq_flags flags = 0) const override;
 
     //
     // llama_memory_hybrid_idx specific API

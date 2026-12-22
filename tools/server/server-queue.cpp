@@ -360,8 +360,15 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
                 break; // go back to process new tasks or terminate
             }
 
-            // no tasks, check for sleeping state
-            if (should_sleep()) {
+            // Absolute deadline of the earliest slot still due for an idle flush (-1 if none / the
+            // feature is off). Entering the sleeping state destroys the context and discards any
+            // unflushed KV, so a pending flush must run first: while one is pending we take the timed
+            // idle path below (bounded by that deadline) rather than the untimed sleep wait, and only
+            // sleep once every due slot has been persisted.
+            const int64_t idle_deadline = callback_idle_deadline ? callback_idle_deadline() : -1;
+
+            // no tasks and nothing left to flush: check for sleeping state
+            if (idle_deadline < 0 && should_sleep()) {
                 QUE_INF("%s", "entering sleeping state\n");
                 sleeping = true;
                 // Call order cb0 -> cb1 -> cb{N}
@@ -387,14 +394,28 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
                 condition_tasks.notify_all(); // notify wait_until_no_sleep()
                 break; // process new tasks
             } else {
-                // wait for new tasks or timeout for checking sleeping condition
-                bool res = condition_tasks.wait_for(lock, max_wait_time, [&]{
-                    return (!queue_tasks.empty() || !running);
-                });
+                // wait for new tasks or timeout for checking the sleeping/idle-flush conditions. The
+                // idle-delay flush only ever SHORTENS this wait toward the earliest slot's flush
+                // deadline (a single timed wakeup, bound by that deadline) — never lengthens it — so a
+                // server not using the feature keeps the exact same idle cadence.
+                const auto pred = [&]{ return (!queue_tasks.empty() || !running); };
+                int64_t timeout_ms = std::chrono::duration_cast<std::chrono::milliseconds>(max_wait_time).count();
+                if (idle_deadline >= 0) {
+                    timeout_ms = std::min(timeout_ms, std::max<int64_t>(0, idle_deadline - ggml_time_ms()));
+                }
+                bool res = condition_tasks.wait_for(lock, std::chrono::milliseconds(timeout_ms), pred);
                 if (res) {
                     break; // new task arrived or terminate
                 }
-                // otherwise, loop again to check sleeping condition
+                // Timed out: flush at most ONE due idle slot on this (main loop) thread, off the
+                // request hot path, then loop again to re-check for queued tasks. Servicing one write
+                // per wakeup keeps a request that lands mid-flush from stalling behind multiple
+                // (potentially multi-GB) writes. Release the queue mutex first — the flush must not
+                // block task posters.
+                if (callback_idle_flush) {
+                    lock.unlock();
+                    callback_idle_flush();
+                }
             }
         }
     }

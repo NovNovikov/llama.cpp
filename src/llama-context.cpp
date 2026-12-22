@@ -6211,6 +6211,69 @@ llm_graph_cb llama_context::graph_get_cb() const {
 // state save/load
 //
 
+class llama_io_write_layout : public llama_io_write_i {
+public:
+    bool layout_only() const override { return true; }
+
+    void write(const void * src, size_t size) override {
+        const auto * bytes = static_cast<const uint8_t *>(src);
+        for (size_t i = 0; i < size; ++i) {
+            hash ^= bytes[i];
+            hash *= 1099511628211ULL;
+        }
+        size_written += size;
+    }
+
+    void write_tensor(ggml_tensor *, size_t, size_t) override {}
+
+    size_t n_bytes() override { return size_written; }
+
+    uint64_t hash = 14695981039346656037ULL; // FNV-1a
+    size_t size_written = 0;
+};
+
+uint64_t llama_state_seq_compat_id(const llama_context * ctx) {
+    const auto & model   = ctx->get_model();
+    const auto & cparams = ctx->get_cparams();
+
+    llama_io_write_layout io;
+    const auto add = [&io](const auto & value) {
+        io.write(&value, sizeof(value));
+    };
+
+    add((uint32_t) LLAMA_STATE_SEQ_VERSION);
+    add(model.arch);
+    add(cparams.ctx_type);
+    add(cparams.n_rs_seq);
+    add(cparams.causal_attn);
+    add(cparams.rope_freq_base);
+    add(cparams.rope_freq_scale);
+
+    for (uint32_t il = 0; il < model.layers.size(); ++il) {
+        if (!model.hparams.has_rope(il)) {
+            continue;
+        }
+        const auto rp = model.get_rope_params(cparams, il);
+        add(il);
+        add(rp.n_rot);
+        add(rp.n_offs);
+        add(rp.type);
+        add(rp.n_ctx_orig);
+        add(rp.freq_base);
+        add(rp.freq_scale);
+        add(rp.ext_factor);
+        add(rp.attn_factor);
+        add(rp.beta_fast);
+        add(rp.beta_slow);
+        io.write_string(rp.factors ? ggml_get_name(rp.factors) : "");
+    }
+
+    if (const auto * memory = ctx->get_memory()) {
+        memory->state_write(io, 0);
+    }
+    return io.hash;
+}
+
 class llama_io_write_dummy : public llama_io_write_i {
 public:
     llama_io_write_dummy(bool skip_tensors) : skip_tensors(skip_tensors) {}
@@ -6815,6 +6878,37 @@ size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, siz
     }
 }
 
+size_t llama_context::state_seq_get_size_range(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+    llama_io_write_dummy io(false);
+    try {
+        io.write(&io_magic, sizeof(io_magic));
+        io.write(&seq_id, sizeof(seq_id));
+        if (memory) {
+            memory->state_write_range(io, seq_id, p0, p1, 0);
+        }
+        return io.n_bytes();
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: error getting range state size: %s\n", __func__, err.what());
+        return 0;
+    }
+}
+
+size_t llama_context::state_seq_get_data_range(
+        llama_seq_id seq_id, llama_pos p0, llama_pos p1, uint8_t * dst, size_t size) {
+    llama_io_write_host io(dst, size);
+    try {
+        io.write(&io_magic, sizeof(io_magic));
+        io.write(&seq_id, sizeof(seq_id));
+        if (memory) {
+            memory->state_write_range(io, seq_id, p0, p1, 0);
+        }
+        return io.n_bytes();
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: error saving range state: %s\n", __func__, err.what());
+        return 0;
+    }
+}
+
 size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * src, size_t size, llama_state_seq_flags flags) {
     std::unique_ptr<llama_io_read_i> io = std::make_unique<llama_io_read_host>(src, size);
 
@@ -6915,7 +7009,7 @@ bool llama_context::state_save_file(const char * filepath, const llama_token * t
     return true;
 }
 
-size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * filepath, llama_token * tokens_out, size_t n_token_capacity, size_t * n_token_count_out) {
+size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * filepath, llama_token * tokens_out, size_t n_token_capacity, size_t * n_token_count_out, llama_state_seq_flags flags) {
     llama_file file(filepath, "rb");
 
     // version checks
@@ -6957,7 +7051,7 @@ size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * file
     {
         const size_t state_size = file.size() - file.tell();
         llama_io_read_file io(&file);
-        const size_t nread = state_seq_read_data(io, seq_id, 0);
+        const size_t nread = state_seq_read_data(io, seq_id, flags);
         if (!nread) {
             LLAMA_LOG_ERROR("%s: failed to restore sequence state\n", __func__);
             return 0;
@@ -6982,6 +7076,28 @@ size_t llama_context::state_seq_save_file(llama_seq_id seq_id, const char * file
     // save the context state using stream saving
     llama_io_write_file io(&file);
     state_seq_write_data(io, seq_id, 0);
+
+    const size_t res = file.tell();
+    GGML_ASSERT(res == sizeof(uint32_t) * 3 + sizeof(llama_token) * n_token_count + io.n_bytes());
+
+    return res;
+}
+
+size_t llama_context::state_seq_save_file_range(llama_seq_id seq_id, const char * filepath, llama_pos p0, llama_pos p1, const llama_token * tokens, size_t n_token_count) {
+    llama_file file(filepath, "wb");
+
+    file.write_u32(LLAMA_STATE_SEQ_MAGIC);
+    file.write_u32(LLAMA_STATE_SEQ_VERSION);
+
+    // save the prompt
+    file.write_u32((uint32_t) n_token_count);
+    file.write_raw(tokens, sizeof(llama_token) * n_token_count);
+
+    // save only the [p0, p1) slice of the sequence state using stream saving
+    llama_io_write_file io(&file);
+    if (memory) {
+        memory->state_write_range(io, seq_id, p0, p1, 0);
+    }
 
     const size_t res = file.tell();
     GGML_ASSERT(res == sizeof(uint32_t) * 3 + sizeof(llama_token) * n_token_count + io.n_bytes());
@@ -7612,6 +7728,20 @@ uint32_t llama_n_rs_seq(const llama_context * ctx) {
     return ctx->get_cparams().n_rs_seq;
 }
 
+void llama_context_get_rope_params(
+        const llama_context * ctx,
+        llama_context_rope_params * params) {
+    const auto & cparams = ctx->get_cparams();
+    params->rope_scaling_type = cparams.rope_scaling_type;
+    params->rope_freq_base    = cparams.rope_freq_base;
+    params->rope_freq_scale   = cparams.rope_freq_scale;
+    params->yarn_ext_factor   = cparams.yarn_ext_factor;
+    params->yarn_attn_factor  = cparams.yarn_attn_factor;
+    params->yarn_beta_fast    = cparams.yarn_beta_fast;
+    params->yarn_beta_slow    = cparams.yarn_beta_slow;
+    params->yarn_orig_ctx     = cparams.n_ctx_orig_yarn;
+}
+
 const llama_model * llama_get_model(const llama_context * ctx) {
     return &ctx->get_model();
 }
@@ -8108,10 +8238,57 @@ size_t llama_state_seq_get_data_ext(llama_context * ctx, uint8_t * dst, size_t s
 
     return ctx->state_seq_get_data(seq_id, dst, size, flags);
 }
+bool llama_state_seq_can_restore_range(const llama_context * ctx) {
+    const auto * memory = llama_get_memory(ctx);
+    return memory && memory->state_can_restore_range();
+}
+
+size_t llama_state_seq_get_size_range(llama_context * ctx, llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+    ctx->synchronize();
+
+    return ctx->state_seq_get_size_range(seq_id, p0, p1);
+}
+size_t llama_state_seq_get_data_range(
+        llama_context * ctx, uint8_t * dst, size_t size, llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+    ctx->synchronize();
+
+    return ctx->state_seq_get_data_range(seq_id, p0, p1, dst, size);
+}
 size_t llama_state_seq_set_data_ext(llama_context * ctx, const uint8_t * src, size_t size, llama_seq_id seq_id, llama_state_seq_flags flags) {
     ctx->synchronize();
 
     return ctx->state_seq_set_data(seq_id, src, size, flags);
+}
+
+size_t llama_state_seq_save_file_data(
+        const char * filepath, const uint8_t * state_data, size_t state_size,
+        const llama_token * tokens, size_t n_token_count) {
+    constexpr size_t state_header_size = sizeof(uint32_t) + sizeof(llama_seq_id);
+    if (state_data == nullptr || state_size < state_header_size ||
+        (tokens == nullptr && n_token_count != 0) ||
+        n_token_count > std::numeric_limits<uint32_t>::max()) {
+        return 0;
+    }
+
+    uint32_t magic = 0;
+    std::memcpy(&magic, state_data, sizeof(magic));
+    if (magic != io_magic) {
+        LLAMA_LOG_ERROR("%s: invalid sequence state data\n", __func__);
+        return 0;
+    }
+
+    try {
+        llama_file file(filepath, "wb");
+        file.write_u32(LLAMA_STATE_SEQ_MAGIC);
+        file.write_u32(LLAMA_STATE_SEQ_VERSION);
+        file.write_u32((uint32_t) n_token_count);
+        file.write_raw(tokens, sizeof(llama_token)*n_token_count);
+        file.write_raw(state_data + state_header_size, state_size - state_header_size);
+        return file.tell();
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: error saving sequence state file: %s\n", __func__, err.what());
+        return 0;
+    }
 }
 
 size_t llama_state_seq_save_file(llama_context * ctx, const char * filepath, llama_seq_id seq_id, const llama_token * tokens, size_t n_token_count) {
@@ -8135,6 +8312,29 @@ size_t llama_state_seq_load_file(llama_context * ctx, const char * filepath, lla
         return 0;
     }
 }
+
+size_t llama_state_seq_save_file_range(llama_context * ctx, const char * filepath, llama_seq_id seq_id, llama_pos p0, llama_pos p1, const llama_token * tokens, size_t n_token_count) {
+    ctx->synchronize();
+
+    try {
+        return ctx->state_seq_save_file_range(seq_id, filepath, p0, p1, tokens, n_token_count);
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: error saving sequence state file: %s\n", __func__, err.what());
+        return 0;
+    }
+}
+
+size_t llama_state_seq_load_file_ext(llama_context * ctx, const char * filepath, llama_seq_id dest_seq_id, llama_state_seq_flags flags, llama_token * tokens_out, size_t n_token_capacity, size_t * n_token_count_out) {
+    ctx->synchronize();
+
+    try {
+        return ctx->state_seq_load_file(dest_seq_id, filepath, tokens_out, n_token_capacity, n_token_count_out, flags);
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: error loading sequence state file: %s\n", __func__, err.what());
+        return 0;
+    }
+}
+
 
 // compat: llama_batch -> llama_batch_ext -> encode/decode
 

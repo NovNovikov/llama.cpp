@@ -986,6 +986,43 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         ));
     }
 
+    // the auto disk prompt/KV cache needs a directory to live in; fail fast & loud rather than
+    // silently doing nothing if --slot-save-auto is set without --slot-save-path.
+    if (params.slot_save_auto && params.slot_save_path.empty()) {
+        throw std::invalid_argument("--slot-save-auto requires --slot-save-path to be set");
+    }
+    // incremental (delta) saving only makes sense for the auto disk cache; reject it without the
+    // master switch rather than silently ignoring it.
+    if (params.slot_save_incremental && !params.slot_save_auto) {
+        throw std::invalid_argument("--slot-save-incremental requires --slot-save-auto");
+    }
+    // --slot-save-block sizes the auto-cache index but is validated unconditionally: a non-positive
+    // block size is never meaningful, so reject it even when the master switch is off.
+    if (params.slot_save_block <= 0) {
+        throw std::invalid_argument("--slot-save-block must be > 0");
+    }
+    // the minimum-snapshot-size floor is validated unconditionally: a negative value is never
+    // meaningful (0 falls back to the block-size floor), so reject it even with the master switch off.
+    if (params.slot_save_min_tokens < 0) {
+        throw std::invalid_argument("--slot-save-min-tokens must be >= 0");
+    }
+    if (params.slot_save_context_min_tokens < 0) {
+        throw std::invalid_argument("--slot-save-context-min-tokens must be >= 0");
+    }
+    if (params.slot_restore_min_tokens < 0) {
+        throw std::invalid_argument("--slot-restore-min-tokens must be >= 0");
+    }
+    if (params.slot_restore_min_tokens > params.slot_save_min_tokens ||
+        params.slot_restore_min_tokens > params.slot_save_context_min_tokens) {
+        throw std::invalid_argument("--slot-restore-min-tokens must not exceed either snapshot save floor");
+    }
+    // idle-delay flush is inert without the master switch (auto_idle_flush_enabled() gates on
+    // auto_cache_enabled()); reject an explicit --slot-save-idle-seconds without --slot-save-auto
+    // rather than silently ignoring it. The default (unset) is left alone so plain servers still run.
+    if (params.slot_save_idle_seconds_set && !params.slot_save_auto) {
+        throw std::invalid_argument("--slot-save-idle-seconds requires --slot-save-auto");
+    }
+
     // if the preserve_reasoning kwarg was not specified explicitly, enable it by default
     if (!params.default_template_kwargs.count("preserve_reasoning")) {
         params.default_template_kwargs["preserve_reasoning"] = "true";
@@ -3786,7 +3823,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_ENDPOINT_SLOTS"));
     add_opt(common_arg(
         {"--slot-save-path"}, "PATH",
-        "path to save slot kv cache (default: disabled)",
+        "path to save slot kv cache to (default: disabled); this flag alone never deletes files. "
+        "eviction/bounded-store behaviour applies only under --slot-save-auto",
         [](common_params & params, const std::string & value) {
             params.slot_save_path = value;
             if (!fs_is_directory(params.slot_save_path)) {
@@ -3798,6 +3836,87 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             }
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SLOT_SAVE_PATH"));
+    add_opt(common_arg(
+        {"--slot-save-max-count"}, "N",
+        string_format("max number of snapshots kept in the --slot-save-auto cache (treated as a dedicated dir); oldest are evicted; no effect without --slot-save-auto (default: %d, 0 = unlimited)", params.slot_save_max_count),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--slot-save-max-count must be >= 0 (0 = unlimited)");
+            }
+            params.slot_save_max_count = value;
+        }
+    ).set_env("LLAMA_ARG_SLOT_SAVE_MAX_COUNT").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--slot-save-max-mb"}, "N",
+        string_format("max total size (MiB) of the --slot-save-auto cache store; oldest snapshots are evicted; no effect without --slot-save-auto (default: %d, 0 = unlimited)", (int) (params.slot_save_max_bytes / (1024 * 1024))),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--slot-save-max-mb must be >= 0 (0 = unlimited)");
+            }
+            params.slot_save_max_bytes = (int64_t) value * 1024 * 1024;
+        }
+    ).set_env("LLAMA_ARG_SLOT_SAVE_MAX_MB").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--slot-save-auto"},
+        "automatically restore/save prompt KV to/from --slot-save-path across requests and restarts (transparent disk prompt cache); requires --slot-save-path (default: disabled)",
+        [](common_params & params) {
+            params.slot_save_auto = true;
+        }
+    ).set_env("LLAMA_ARG_SLOT_SAVE_AUTO").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--slot-save-incremental"},
+        "for the auto disk cache, save only the KV delta added since the last checkpoint instead of a "
+        "complete snapshot each time (much less disk/PCIe write for a growing conversation); hybrid/SWA "
+        "models still write their recurrent/sliding-window state whole. Requires --slot-save-auto "
+        "(default: complete snapshots)",
+        [](common_params & params) {
+            params.slot_save_incremental = true;
+        }
+    ).set_env("LLAMA_ARG_SLOT_SAVE_INCREMENTAL").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--slot-save-block"}, "N",
+        string_format("token-ID hash block size for the auto disk cache index; reuse granularity "
+                      "is one block (default: %d)", params.slot_save_block),
+        [](common_params & params, int value) {
+            params.slot_save_block = value;
+        }
+    ).set_env("LLAMA_ARG_SLOT_SAVE_BLOCK").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--slot-save-min-tokens"}, "N",
+        string_format("minimum snapshot size (tokens) worth persisting to the auto disk cache; "
+                      "smaller prefixes are skipped as not worth the write. The effective floor is "
+                      "max(--slot-save-block, this) (default: %d)", params.slot_save_min_tokens),
+        [](common_params & params, int value) {
+            params.slot_save_min_tokens = value;
+        }
+    ).set_env("LLAMA_ARG_SLOT_SAVE_MIN_TOKENS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--slot-save-context-min-tokens"}, "N",
+        string_format("minimum shared-context base size worth persisting to the auto disk cache; "
+                      "the effective floor is max(--slot-save-block, this) (default: %d)",
+                      params.slot_save_context_min_tokens),
+        [](common_params & params, int value) {
+            params.slot_save_context_min_tokens = value;
+        }
+    ).set_env("LLAMA_ARG_SLOT_SAVE_CONTEXT_MIN_TOKENS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--slot-restore-min-tokens"}, "N",
+        string_format("skip auto disk cache restore when the verified prefix is shorter than N tokens "
+                      "(default: %d)", params.slot_restore_min_tokens),
+        [](common_params & params, int value) {
+            params.slot_restore_min_tokens = value;
+        }
+    ).set_env("LLAMA_ARG_SLOT_RESTORE_MIN_TOKENS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--slot-save-idle-seconds"}, "N",
+        string_format("flush a slot's warm KV to the auto disk cache after N seconds of idleness, "
+                      "so a lone request survives a crash and is visible to peer instances without "
+                      "further traffic; requires --slot-save-auto (default: %d, -1 = disabled)", params.slot_save_idle_seconds),
+        [](common_params & params, int value) {
+            params.slot_save_idle_seconds = value;
+            params.slot_save_idle_seconds_set = true;
+        }
+    ).set_env("LLAMA_ARG_SLOT_SAVE_IDLE_SECONDS").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"--media-path"}, "PATH",
         "directory for loading local media files; files can be accessed via file:// URLs using relative paths (default: disabled)",

@@ -177,6 +177,7 @@ struct common_chat_msg_span {
 
 struct common_chat_msg_spans {
     std::vector<common_chat_msg_span> spans;
+    llama_tokens assistant_end_tokens;
 
     void add(common_chat_role role, size_t pos, size_t len) {
         spans.push_back({ role, pos, len });
@@ -199,12 +200,93 @@ struct common_chat_msg_spans {
         }
         return -1;
     }
+
+    int32_t first_assistant_message_pos() const {
+        for (const auto & span : spans) {
+            if (span.role == COMMON_CHAT_ROLE_ASSISTANT) {
+                return (int32_t) span.pos;
+            }
+        }
+        return -1;
+    }
+
+    // A rendered prompt may finish with an assistant marker that closes the final user turn and
+    // starts generation instructions. That span is not a historical assistant reply.
+    int32_t first_historical_assistant_message_pos() const {
+        const int32_t last_user_pos = last_user_message_pos();
+        for (const auto & span : spans) {
+            if (span.role == COMMON_CHAT_ROLE_ASSISTANT &&
+                (last_user_pos < 0 || (int32_t) span.pos < last_user_pos)) {
+                return (int32_t) span.pos;
+            }
+        }
+        return -1;
+    }
+
+    int32_t last_assistant_message_end() const {
+        for (auto it = spans.rbegin(); it != spans.rend(); ++it) {
+            if (it->role == COMMON_CHAT_ROLE_ASSISTANT) {
+                return (int32_t) (it->pos + it->len);
+            }
+        }
+        return -1;
+    }
+
+    int32_t last_historical_assistant_message_end() const {
+        const int32_t last_user_pos = last_user_message_pos();
+        for (auto it = spans.rbegin(); it != spans.rend(); ++it) {
+            if (it->role == COMMON_CHAT_ROLE_ASSISTANT &&
+                (last_user_pos < 0 || (int32_t) it->pos < last_user_pos)) {
+                return (int32_t) (it->pos + it->len);
+            }
+        }
+        return -1;
+    }
+
+    int32_t nth_last_assistant_message_pos(size_t n) const {
+        if (n == 0) {
+            return -1;
+        }
+        for (auto it = spans.rbegin(); it != spans.rend(); ++it) {
+            if (it->role == COMMON_CHAT_ROLE_ASSISTANT && --n == 0) {
+                return (int32_t) it->pos;
+            }
+        }
+        return -1;
+    }
+
+    // Token offset of the first user message: the end of the leading shared
+    // system/developer/tool/RAG context. -1 when no user span was detected.
+    int32_t first_user_message_pos() const {
+        for (const auto & span : spans) {
+            if (span.role == COMMON_CHAT_ROLE_USER) {
+                return (int32_t) span.pos;
+            }
+        }
+        return -1;
+    }
+
+    int32_t nth_last_historical_assistant_message_pos(size_t n) const {
+        if (n == 0) {
+            return -1;
+        }
+        const int32_t last_user_pos = last_user_message_pos();
+        for (auto it = spans.rbegin(); it != spans.rend(); ++it) {
+            if (it->role == COMMON_CHAT_ROLE_ASSISTANT &&
+                (last_user_pos < 0 || (int32_t) it->pos < last_user_pos) && --n == 0) {
+                return (int32_t) it->pos;
+            }
+        }
+        return -1;
+    }
 };
 
 struct common_chat_msg_delimiter {
     common_chat_role role = COMMON_CHAT_ROLE_UNKNOWN;
     std::string      delimiter;
     llama_tokens     tokens = {};
+    std::string      end_delimiter = {};
+    llama_tokens     end_tokens = {};
 };
 
 struct common_chat_msg_delimiters {
@@ -222,6 +304,9 @@ struct common_chat_msg_delimiters {
     // split tokens into message spans. skips maps a start index to a length of a region to jump over without matching
     common_chat_msg_spans split(const llama_tokens & tokens, const std::map<size_t, size_t> & skips = {}) const;
 };
+
+// parse the message delimiters a client sent with the request
+common_chat_msg_delimiters common_chat_msg_delimiters_parse(const common_json & delimiters);
 
 struct common_chat_tool {
     std::string name;

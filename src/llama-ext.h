@@ -220,3 +220,10 @@ LLAMA_API void llama_mtp_verify_kv_allow(bool allow);
 
 // opt-in set and allowed
 LLAMA_API bool llama_mtp_verify_kv_enabled();
+
+// True when the active memory backend can compose range states with NO_CLEAR.
+LLAMA_API bool llama_state_seq_can_restore_range(const struct llama_context * ctx);
+
+// Sequence state layout and RoPE settings, independent of the tokens in the context.
+// Callers must also check model weights and adapters.
+LLAMA_API uint64_t llama_state_seq_compat_id(const llama_context * ctx);

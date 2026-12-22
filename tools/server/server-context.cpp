@@ -16,6 +16,17 @@
 
 #include "build-info.h"
 #include "common.h"
+#include "gguf.h"
+#include "llama-cpp.h"
+#include <unordered_set>
+#include <condition_variable>
+#include <optional>
+#ifndef _WIN32
+#include <unistd.h>
+#else
+#include <process.h>
+#define getpid _getpid
+#endif
 #include "fit.h"
 #include "llama.h"
 #include "../../src/llama-ext.h" // staging API: llama_get_embeddings_pool_span
@@ -386,7 +397,12 @@ static bool task_can_split(const server_task & task, llama_context * ctx) {
     return false;
 }
 
+#include "server-auto-cache-index.h"
+#include "server-auto-model-files.h"
+
 struct server_slot {
+    std::shared_ptr<std::atomic_bool> auto_disk_checkpoint_published;
+    bool auto_idle_flushed = false;
     int id;
 
     // the current task restored a context checkpoint, i.e. the client did not resend the cached tokens verbatim
@@ -472,6 +488,7 @@ struct server_slot {
     slot_state state = SLOT_STATE_IDLE;
 
     server_prompt prompt;
+    std::vector<std::pair<int32_t, bool>> semantic_disk_targets; // token count, historical reply checkpoint
 
     bool prompt_save(server_prompt_cache & prompt_cache) const {
         if (prompt.tokens.size() == 0) {
@@ -911,6 +928,7 @@ struct server_slot {
         SLT_DBG(*this, "%s", "\n");
 
         spec_is_replay = false;
+        semantic_disk_targets.clear();
 
         last_nl_pos    = 0;
         generated      = {};
@@ -1181,6 +1199,7 @@ struct server_slot {
 
             SLT_INF(*this, "stop processing: n_tokens = %d, truncated = %d\n", prompt.n_tokens(), truncated);
 
+            auto_idle_flushed = false;
             t_last_used = ggml_time_us();
 
             // [TAG_PREEMPT] A parked slot has no cells, so drop the mirror or the next task prefix-matches an empty cache.
@@ -1740,7 +1759,11 @@ private:
 
     int64_t t_last_load_progress_ms = 0;
 
+    uint64_t fp_mmproj = 0;
+#include "server-auto-cache-methods.inc"
+
     void destroy() {
+        auto_writer_stop_and_join();
         preempt_recompute_logged = false;
 
         spec.reset();
@@ -1766,6 +1789,7 @@ private:
                 // note: for sleeping == false, event is emitted by load_model()
             }
             SRV_INF("%s", "server is entering sleeping state\n");
+            auto_save_slots_at_shutdown();
             moe_carry.n_moe_cache_hits   = metrics.n_moe_cache_hits;
             moe_carry.n_moe_cache_misses = metrics.n_moe_cache_misses;
             moe_carry.moe_cache_bytes    = metrics.moe_cache_bytes;
@@ -2386,6 +2410,20 @@ private:
 
         model_name = server_get_model_name(params_base);
 
+        auto_identity_valid = params_base.slot_save_auto && auto_model_files_identity_hash(params_base, fp_model_files);
+        auto_lora_valid = true;
+        fp_mmproj = 0;
+        if (params_base.slot_save_auto && mctx && !mmproj_header_fingerprint(params_base.mmproj.path, fp_mmproj)) {
+            SRV_WRN("%s", "auto disk checkpoints disabled: projector identity unavailable\n");
+        }
+        if (auto_cache_enabled()) {
+            cur_fp = auto_compute_fingerprint();
+            auto_index_scan();
+        } else if (params_base.slot_save_auto) {
+            auto_index_scan(); // clear any prior model-local state, do not scan when unavailable
+            SRV_WRN("%s", "auto disk checkpoints unavailable for this model/draft configuration\n");
+        }
+
         model_aliases = params_base.model_alias;
         model_tags    = params_base.model_tags;
 
@@ -2417,6 +2455,7 @@ private:
         queue_tasks.on_yield_accepts([](const server_task & task) {
             return task_allowed_while_yielding(task);
         });
+        queue_tasks.on_idle_flush([this]() { return auto_idle_next_deadline(); }, [this]() { auto_idle_flush(); });
         queue_tasks.on_update_slots([this]() {
             update_slots();
         });
@@ -2587,6 +2626,7 @@ private:
 
                 if (params_base.kv_unified) {
                     // [TAG_IDLE_SLOT_CLEAR]
+                    if (auto_cache_enabled()) { auto_save_slot_if_useful(slot); }
                     slot.prompt_clear();
                 }
             }
@@ -2738,6 +2778,7 @@ private:
     }
 
     bool launch_slot_with_task(server_slot & slot, server_task && task) {
+        slot.auto_disk_checkpoint_published = auto_cache_enabled() ? std::make_shared<std::atomic_bool>(false) : nullptr;
         auto task_loras = get_task_lora(task);
 
         // the state can come from the prompt cache, so it is compared with its own lora config, not with the one of the last task
@@ -3615,6 +3656,37 @@ private:
         SLT_INF(slot, "generation checkpoint at n_tokens = %" PRId64 " took %.2f ms\n", n_tokens, (ggml_time_us() - t_start) / 1000.0);
     }
 
+    // Message-start delimiters alone cannot locate the end of an assistant reply when a template
+    // emits text between that reply and the next user marker. A template may supply an explicit
+    // assistant terminator; use it where available instead of treating the next user marker as an
+    // implicit assistant end.
+    int32_t semantic_last_historical_assistant_end(
+            const server_tokens & tokens,
+            const common_chat_msg_spans & spans) const {
+        const auto & assistant_end_tokens = spans.assistant_end_tokens;
+        if (assistant_end_tokens.empty()) {
+            return spans.last_historical_assistant_message_end();
+        }
+
+        const auto & cell_tokens = tokens.get_cell_tokens();
+        const int32_t last_user_pos = spans.last_user_message_pos();
+        for (auto it = spans.spans.rbegin(); it != spans.spans.rend(); ++it) {
+            if (it->role != COMMON_CHAT_ROLE_ASSISTANT ||
+                (last_user_pos >= 0 && (int32_t) it->pos >= last_user_pos)) {
+                continue;
+            }
+
+            const size_t end = std::min(tokens.size(), it->pos + it->len);
+            for (size_t pos = it->pos; pos + assistant_end_tokens.size() <= end; ++pos) {
+                if (std::equal(assistant_end_tokens.begin(), assistant_end_tokens.end(), cell_tokens.begin() + pos)) {
+                    return (int32_t) (pos + assistant_end_tokens.size());
+                }
+            }
+            return -1;
+        }
+        return -1;
+    }
+
     // n_tokens_cur: the number of tokens added to the batch for the current slot
     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
         const int id_task = slot.task->id;
@@ -3980,6 +4052,9 @@ private:
                         }
                     }
 
+                    if (auto_cache_enabled() && !slot->prompt.tokens.empty() && slot->prompt.tokens.get_common_prefix(task.tokens) < slot->prompt.tokens.size()) {
+                        auto_save_slot_if_useful(*slot);
+                    }
                     // the task is not deferred past this point
                     if (plan.update_cache && prompt_cache) {
                         update_prompt_cache(*slot, task);
@@ -4236,6 +4311,7 @@ private:
 
                         slot->prompt.clear();
                         slot->prompt.tokens = std::move(restored);
+                        slot->prompt.disk_prefix_valid = false; // manual files lack automatic-cache provenance
                     } catch (const std::exception & err) {
                         slot->prompt_clear();
                         send_error(task, std::string("Unable to restore slot: ") + err.what(), ERROR_TYPE_INVALID_REQUEST);
@@ -4320,6 +4396,9 @@ private:
                     }
                     // TODO @ngxson : make lora_adapters a dedicated member of server_context
                     params_base.lora_adapters = new_loras;
+                    if (params_base.slot_save_auto) {
+                        auto_lora_valid = auto_lora_hash(new_loras) == cur_fp.fp_lora;
+                    }
                     auto res = std::make_unique<server_task_result_apply_lora>();
                     res->id = task.id;
                     queue_results.send(std::move(res));
@@ -6125,6 +6204,7 @@ private:
                 preempt_shift_pending = true;
 
                 slot.mem.seq_rm (slot.id, n_keep            , n_keep + n_discard);
+                slot.prompt.disk_prefix_valid = false;
                 slot.mem.seq_add(slot.id, n_keep + n_discard, slot.prompt.tokens.pos_next(), -n_discard);
 
                 // [TAG_PREEMPT] the aLoRA invocation moves with its tokens, or a recompute park would replay the adapted tokens without the adapter
@@ -6364,6 +6444,20 @@ private:
                     // [TAG_PREEMPT] The re-prefill list of a recompute park, else the request's prompt.
                     const int32_t n_input_tokens = slot.preempt_n_input();
 
+                    // The preceding decode has completed; publish decoded prefixes before appending suffix tokens.
+                    if (slot.state == SLOT_STATE_PROCESSING_PROMPT && !slot.preempt_reprefill &&
+                            !slot.semantic_disk_targets.empty()) {
+                        const int32_t at = slot.prompt.n_tokens();
+                        while (!slot.semantic_disk_targets.empty() && slot.semantic_disk_targets.front().first <= at) {
+                            const auto target = slot.semantic_disk_targets.front();
+                            slot.semantic_disk_targets.erase(slot.semantic_disk_targets.begin());
+                            if (target.first == at &&
+                                    llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id) == slot.prompt.tokens.pos_next() - 1) {
+                                auto_save_slot_if_useful(slot, at, /*queue_background=*/true, target.second);
+                            }
+                        }
+                    }
+
                     // used to determine the number of tokens added to the batch for the current slot
                     const auto n_tokens_prev = batch.size();
 
@@ -6399,6 +6493,7 @@ private:
 
                         // keep track how many tokens we can reuse from the previous state
                         int n_past = 0;
+                        int fresh_disk_prefix = -1;
 
                         // empty prompt passed -> release the slot and send empty response
                         if (input_tokens.empty()) {
@@ -6467,6 +6562,43 @@ private:
                             if (slot.task->params.cache_prompt && !slot.task->is_stateless()) {
                                 // reuse any previously computed tokens that are common with the new prompt
                                 n_past = slot.prompt.tokens.get_common_prefix(input_tokens);
+                                if (auto_cache_enabled()
+                                        && slot.task->need_sampling()        // generative only (not embed/rerank)
+                                        && slot.alora_invocation_start <= 0      // aLoRA caching bound (mirror below)
+                                        && are_lora_equal(slot.lora, params_base.lora_adapters)) { // fp captures global LoRA (invariant 3)
+                                    std::vector<server_media_record> req_media;
+                                    try {
+                                        req_media = input_tokens.extract_media_records();
+                                    } catch (const std::exception & e) {
+                                        SLT_WRN(slot, "auto-restore: skipped request with unverifiable media, %s\n", e.what());
+                                    }
+                                    // Try candidates best-first (longest usable snapshot first). Each
+                                    // rejected candidate costs only a small .meta read + byte-compare; the
+                                    // multi-GB state loads only once a candidate passes its gates. This
+                                    // fall-through lets a corrupt or colliding longer snapshot yield to the
+                                    // next shorter exact prefix without opening unrelated cache files.
+                                    int n_keep_ram = n_past > 0 ? slot.prompt.get_reuse(n_past, n_past < slot.task->n_tokens(),
+                                            n_swa_reuse, llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id)).n_past : 0;
+                                    const auto disk_candidates = auto_index_lookup(input_tokens.get_cell_tokens(), req_media);
+                                    SLT_INF(slot, "auto-restore: RAM raw prefix=%d, usable prefix=%d, disk candidates=%zu\n",
+                                            n_past, n_keep_ram, disk_candidates.size());
+
+                                    for (const auto & cand : disk_candidates) {
+                                        const auto result = auto_restore_into_slot(slot, cand, input_tokens, n_keep_ram);
+                                        if (result == auto_restore_result::loaded) {
+                                            n_past = slot.prompt.tokens.get_common_prefix(input_tokens);
+                                            fresh_disk_prefix = n_past;
+                                            break;
+                                        }
+                                        if (result == auto_restore_result::slot_lost) {
+                                            // PARTIAL_ONLY checkpoints assume the original global KV is still live.
+                                            // It is gone. Try the next candidate from empty RAM, or prefill cold.
+                                            n_past = 0;
+                                            n_keep_ram = 0;
+                                        }
+                                    }
+                                }
+
 
                                 // the children start from the shared prefix, do not go past it
                                 if (slot.task->n_tokens_shared > 0) {
@@ -6528,6 +6660,7 @@ private:
 
                                             slot.mem.seq_rm (slot.id, head_p, head_c);
                                             slot.mem.seq_add(slot.id, head_c, head_c + n_match, kv_shift);
+                                            if (kv_shift != 0) { slot.prompt.disk_prefix_valid = false; }
 
                                             preempt_shift_pending = true;
 
@@ -6558,7 +6691,7 @@ private:
                             // ref: https://github.com/ggml-org/llama.cpp/pull/24110
                             const bool has_new_tokens = (n_past < slot.task->n_tokens());
 
-                            if (n_past > 0 && n_past <= slot.prompt.n_tokens()) {
+                            if (n_past > 0 && n_past <= slot.prompt.n_tokens() && fresh_disk_prefix != n_past) {
                                 const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
                                 if (pos_min == -1) {
                                     SLT_ERR(slot, "n_past = %d, slot.prompt.tokens.size() = %d, seq_id = %d, pos_min = %d\n", n_past, (int) slot.prompt.tokens.size(), slot.id, pos_min);
@@ -6667,6 +6800,43 @@ private:
                         metrics.add_prompt_cached(n_past);
 
                         slot.prompt.tokens.keep_first(n_past);
+                        if (n_past == 0) { slot.prompt.disk_prefix_valid = true; }
+
+                        // Explicit prefix captures also work for full-attention models that need no RAM rollback checkpoint.
+                        // Keep the donor's block-aligned shared-system base and historical-assistant counting.
+                        slot.semantic_disk_targets.clear();
+                        if (auto_cache_enabled() && slot.prompt.disk_prefix_valid && slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
+                                slot.task->params.cache_prompt && !slot.task->is_stateless() &&
+                                !slot.preempt_reprefill && slot.task->need_sampling() && slot.can_split() &&
+                                llama_get_causal_attn(ctx_tgt) && llama_get_memory(ctx_tgt) &&
+                                slot.alora_invocation_start <= 0 && are_lora_equal(slot.lora, params_base.lora_adapters)) {
+                            const auto & spans = slot.task->params.message_spans;
+                            const int32_t boundary = spans.first_user_message_pos();
+                            const int32_t block = params_base.slot_save_block;
+                            const int32_t floor = std::max(block, params_base.slot_save_min_tokens);
+                            const auto add_target = [&](int32_t pos, int32_t minimum, bool historical) {
+                                if (pos > n_past && pos >= minimum && pos < n_input_tokens && input_tokens.boundary_is_chunk_safe(pos)) {
+                                    auto it = std::find_if(slot.semantic_disk_targets.begin(), slot.semantic_disk_targets.end(),
+                                        [pos](const auto & target) { return target.first == pos; });
+                                    if (it == slot.semantic_disk_targets.end()) {
+                                        slot.semantic_disk_targets.emplace_back(pos, historical);
+                                    } else {
+                                        it->second |= historical;
+                                    }
+                                }
+                            };
+                            if (!input_tokens.has_media() && boundary > 0 && block > 0) {
+                                add_target(boundary - boundary % block,
+                                        std::max(floor, params_base.slot_save_context_min_tokens), false);
+                            }
+                            add_target(spans.nth_last_historical_assistant_message_pos(5), floor, true);
+                            add_target(semantic_last_historical_assistant_end(input_tokens, spans), floor, true);
+                            std::sort(slot.semantic_disk_targets.begin(), slot.semantic_disk_targets.end());
+                            for (const auto & target : slot.semantic_disk_targets) {
+                                SLT_INF(slot, "auto-save: %s checkpoint boundary armed at %d\n",
+                                        target.second ? "historical-assistant" : "shared-context", target.first);
+                            }
+                        }
 
                         // this is to signal the client that the request has started processing
                         if (slot.task->params.stream) {
@@ -6870,6 +7040,13 @@ private:
                             /* is_prompt = */ true);
                         slot.set_batch_decision(batch, slot.prompt.n_tokens());
                         slot.prompt.tokens.push_back(cur_tok);
+
+                        // Split only an enabled disk-cache request at a selected semantic boundary.
+                        // The prefix will be saved after this batch decodes.
+                        if (!slot.preempt_reprefill && !slot.semantic_disk_targets.empty() &&
+                                slot.prompt.n_tokens() == slot.semantic_disk_targets.front().first) {
+                            break;
+                        }
 
                         // break at the last user message, or at user messages at least min step past the last checkpoint
                         if (do_checkpoint && !fuse_rest && spans.is_user_start(slot.prompt.n_tokens())) {
@@ -8052,6 +8229,8 @@ bool server_context::load_model(common_params & params) {
 void server_context::start_loop() {
     auto & params = impl->params_base;
     impl->queue_tasks.start_loop(params.sleep_idle_seconds * 1000);
+    impl->auto_save_slots_at_shutdown();
+    impl->auto_writer_stop_and_join();
 }
 
 void server_context::terminate() {
@@ -8223,6 +8402,29 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             inputs = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, prompt, true, true, ctx_server.init_opt);
         }
 
+        // A native completion may already be rendered. Derive delimiters from its loaded template
+        // only for semantic disk caching and when the request lacks a chat session.
+        common_chat_msg_delimiters native_checkpoint_delimiters;
+        if (params.slot_save_auto && !params.slot_save_path.empty() && !chat_session.has_template() && type == SERVER_TASK_TYPE_COMPLETION) {
+            native_checkpoint_delimiters = common_chat_msg_delimiters_parse(json_value(data, "message_delimiters", json::array()));
+            if (native_checkpoint_delimiters.delimiters.empty() && meta->chat_params.tmpls) {
+                try {
+                    common_chat_templates_inputs probe;
+                    probe.messages.resize(2);
+                    probe.messages[0].role = "user"; probe.messages[1].role = "assistant";
+                    probe.use_jinja = meta->chat_params.use_jinja;
+                    probe.reasoning_format = meta->chat_params.reasoning_format;
+                    probe.enable_thinking = meta->chat_params.enable_thinking;
+                    probe.chat_template_kwargs = meta->chat_params.chat_template_kwargs;
+                    probe.force_pure_content = meta->chat_params.force_pure_content;
+                    native_checkpoint_delimiters = common_chat_templates_apply(meta->chat_params.tmpls.get(), probe).message_delimiters;
+                } catch (const std::exception & e) {
+                    SRV_WRN("failed to derive checkpoint message delimiters from chat template: %s\n", e.what());
+                }
+            }
+            native_checkpoint_delimiters.tokenize(ctx_server.vocab);
+        }
+
         // tasks.reserve(inputs.size()); // TODO: this is inaccurate due to child tasks
 
         for (size_t i = 0; i < inputs.size(); i++) {
@@ -8238,6 +8440,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                     data);
 
             task.apply_chat_session(chat_session);
+            if (!native_checkpoint_delimiters.delimiters.empty()) {
+                task.params.message_spans = task.tokens.find_message_spans(native_checkpoint_delimiters);
+            }
 
             task.id_slot = json_value(data, "id_slot", -1);
             sse_ping_interval = task.params.sse_ping_interval;

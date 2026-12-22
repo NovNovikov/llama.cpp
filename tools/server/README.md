@@ -1349,6 +1349,42 @@ In *router mode* the query param `?model={model_id}` has to be set. This endpoin
 }
 ```
 
+### Automatic disk prompt checkpoints (fork)
+
+The automatic disk cache is opt-in. Unlike the server's in-memory prompt/context checkpoints, it can reuse a verified prompt prefix across conversations and server restarts. It stores inference state and the exact prompt token IDs (the IDs can be decoded back into text), so treat the directory as private chat data. It does **not** increase the model's context length or save VRAM by itself. Capturing a snapshot requires copying its state to host memory; restoring it requires reading that state and transferring it back to the inference backend.
+
+For a standalone server, create the cache directory first and start with, for example:
+
+```sh
+llama-server -m model.gguf --slot-save-path ./kv-cache --slot-save-auto --slot-save-max-mb 16384 --slot-save-incremental
+```
+
+When using **Unsloth Studio**, use this fork's `llama-server` binary and add `--slot-save-auto --slot-save-max-mb 16384 --slot-save-incremental` to its llama.cpp extra arguments. Studio supplies its own `--slot-save-path` for its manual resume files; do not provide a second path in extra arguments. The automatic cache owns only its recognized `auto-...-whole.bin` / `auto-...-delta-v2.bin` units and sidecars. It does not evict Studio's `resume-*.bin` or other manual slot files. The configured automatic-cache quota is therefore separate from the Studio manual-save footprint, although the physical free-space check covers the same filesystem.
+
+**Semantic positions.** When a generative request with cacheable history is being prefetched, the server can capture three prefixes:
+
+1. The shared leading system/developer/tool context, just before the first user-message marker, rounded down to a `--slot-save-block` boundary.
+2. The start of the fifth historical assistant span counted backwards from the last user message (not the fifth arbitrary user/assistant message). A template may render reasoning or tool channels as separate assistant spans.
+3. The end of the last historical assistant span (its explicit terminator if one is known, otherwise the next detected message boundary). The final assistant generation marker after the last user message is not a historical reply.
+
+A point must be recognized in the rendered token stream, fall in the newly decoded prefix, be large enough, and have a completed KV state before it is saved. Short histories can have fewer than three points. When no historical snapshot was published, a normal full-slot save can also occur on slot reassignment, idle flush, sleep or graceful termination. Existing compatible RAM reuse takes priority when loading from disk would not improve the usable prefix by at least one block. A disk restore requires an exact matching stored prefix and compatible model/state settings; incompatible or missing snapshots are skipped and the prompt is evaluated normally.
+
+| Option | Default | Purpose |
+| --- | --- | --- |
+| `--slot-save-auto` | off | Enable transparent automatic disk save/restore; requires an existing `--slot-save-path`. |
+| `--slot-save-incremental` | off | Write a range delta on supported, composable KV backends; otherwise save a complete snapshot. |
+| `--slot-save-block N` | 256 | Token block size; also the minimum save size and the disk-vs-RAM reuse margin. |
+| `--slot-save-min-tokens N` | 1024 | Historical and general snapshot minimum, at least one block. |
+| `--slot-save-context-min-tokens N` | 4096 | Additional minimum for the shared-system checkpoint; the ordinary save minimum and block minimum also apply. |
+| `--slot-restore-min-tokens N` | 0 | Minimum verified restore size; must not exceed either configured save minimum. |
+| `--slot-save-max-count N` | 0 | Maximum automatic snapshot units (0 = unlimited). |
+| `--slot-save-max-mb N` | 0 | Maximum automatic snapshot bytes, expressed in MiB (0 = unlimited). |
+| `--slot-save-idle-seconds N` | 60 | Flush idle slots after N seconds (-1 = disabled). Requires auto-save when specified explicitly. |
+
+Before writing, the server reserves physical free space and enforces the configured quotas by removing eligible old automatic units. Incremental ancestors and pinned units are protected; if the full new unit cannot fit safely, the write is skipped. Automatic writers in one directory serialize their transactions. This is separate from the host-RAM prompt cache, and the explicit `/slots` save/restore endpoints continue to work independently.
+
+**Limits:** Automatic disk save/restore is disabled for an initialized speculative/draft context (including MTP or DFlash) and encoder models, because this format does not yet save a matching draft state. It is also skipped for incompatible per-request adapters, uncached/stateless requests or media with unverified identity. The incremental option falls back to complete snapshots on unsupported memory layouts. These constraints do not disable Studio's existing manual-save mechanism.
+
 ### GET `/lora-adapters`: Get list of all LoRA adapters
 
 This endpoint returns the loaded LoRA adapters. You can add adapters using `--lora` when starting the server, for example: `--lora my_adapter_1.gguf --lora my_adapter_2.gguf ...`

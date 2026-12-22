@@ -779,6 +779,33 @@ struct common_params {
     bool log_json = false;
 
     std::string slot_save_path;
+    // bounded slot-save store (LRU eviction by mtime; a state file + its .logits sidecar are
+    // evicted together as one unit). Default 0 = unlimited: plain --slot-save-path never deletes
+    // anything (upstream behaviour). Eviction is opt-in and only runs when --slot-save-auto is set,
+    // i.e. when --slot-save-path is a server-owned auto-cache directory (see auto_cache_enabled()).
+    int32_t slot_save_max_count = 0;  // max snapshots in slot_save_path (0 = unlimited)
+    int64_t slot_save_max_bytes = 0;  // total byte cap of the store (0 = unlimited)
+    // --- auto disk prompt/KV cache (opt-in, default OFF; see tools/server "auto disk cache") ---
+    // master switch for the transparent cross-process prompt/KV cache. Requires slot_save_path.
+    // When false the whole feature is inert: no startup dir scan, no index, no per-request hashing.
+    bool    slot_save_auto  = false;  // master switch; requires slot_save_path to be set
+    bool    slot_save_incremental = false; // save only the KV delta since the last checkpoint instead
+                                           // of a complete snapshot each time; requires slot_save_auto
+    int32_t slot_save_block = 256;    // token-ID hash block size (vLLM-APC / SGLang-radix style)
+    // minimum snapshot size (in cells/tokens) worth persisting: a trivially small prefix saves
+    // little prefill against the state-file write + later restore, so it is skipped. The effective
+    // floor is max(slot_save_block, slot_save_min_tokens) — a snapshot must always cover >= 1 block.
+    int32_t slot_save_min_tokens = 1024;
+    // floor for a separately persisted leading shared-context base. It is larger
+    // than the regular snapshot floor because a distinct base should amortize its I/O.
+    int32_t slot_save_context_min_tokens = 4096;
+    // skip disk restore below this verified prefix length when re-prefill is cheaper.
+    int32_t slot_restore_min_tokens = 0;
+    // idle-delay flush: persist a slot's warm KV after this many seconds of idleness, so a lone
+    // request's state survives a crash and becomes visible to peer instances without waiting for
+    // the next task to arrive. -1 disables it (legacy write-on-reuse/shutdown only).
+    int32_t slot_save_idle_seconds = 60;
+    bool    slot_save_idle_seconds_set = false; // true once --slot-save-idle-seconds is given explicitly
     std::string media_path; // path to directory for loading media files
     bool media_allow_private_urls = false; // allow http(s) media URLs on local or private addresses
 

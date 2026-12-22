@@ -117,7 +117,31 @@ const char * common_chat_role_to_string(common_chat_role role) {
 void common_chat_msg_delimiters::tokenize(const llama_vocab * vocab) {
     for (auto & d : delimiters) {
         d.tokens = common_tokenize(vocab, d.delimiter, false, true);
+        d.end_tokens = d.end_delimiter.empty() ? llama_tokens{} : common_tokenize(vocab, d.end_delimiter, false, true);
     }
+}
+
+common_chat_msg_delimiters common_chat_msg_delimiters_parse(const json & delimiters) {
+    common_chat_msg_delimiters result;
+
+    if (!delimiters.is_array()) {
+        return result;
+    }
+
+    result.delimiters.reserve(delimiters.size());
+    for (const auto & d : delimiters) {
+        if (!d.is_object()) {
+            continue;
+        }
+        result.delimiters.push_back({
+            common_chat_role_from_string(d.value("role", std::string())),
+            d.value("delimiter", std::string()),
+            {},
+            d.value("end_delimiter", std::string()),
+        });
+    }
+
+    return result;
 }
 
 common_chat_msg_spans common_chat_msg_delimiters::split(const llama_tokens & tokens, const std::map<size_t, size_t> & skips) const {
@@ -131,7 +155,7 @@ common_chat_msg_spans common_chat_msg_delimiters::split(const llama_tokens & tok
             continue;
         }
         for (const auto & d : delimiters) {
-            if (i + d.tokens.size() > tokens.size()) {
+            if (d.tokens.empty() || d.tokens.size() > tokens.size() - i) {
                 continue;
             }
             if (std::equal(d.tokens.begin(), d.tokens.end(), tokens.begin() + i)) {
@@ -145,6 +169,12 @@ common_chat_msg_spans common_chat_msg_delimiters::split(const llama_tokens & tok
     matches.emplace_back(COMMON_CHAT_ROLE_UNKNOWN, tokens.size());
 
     common_chat_msg_spans spans;
+    for (const auto & d : delimiters) {
+        if (d.role == COMMON_CHAT_ROLE_ASSISTANT && !d.end_tokens.empty()) {
+            spans.assistant_end_tokens = d.end_tokens;
+            break;
+        }
+    }
     for (size_t i = 0; i + 1 < matches.size(); i++) {
         const auto & curr = matches[i];
         const auto & next = matches[i + 1];
