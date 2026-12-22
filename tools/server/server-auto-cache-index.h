@@ -114,12 +114,13 @@ static bool slot_save_parse_node_id(const std::string & state_path, uint64_t & n
 // fixed-header allowance. The state-size API reports the serialized payload,
 // not the token list in its file header. Overflow must deny the reservation.
 static uintmax_t slot_save_estimate_unit_bytes(size_t state_size, size_t n_tokens,
-        const std::vector<server_media_record> & media, bool /*delta*/) {
+        const std::vector<server_media_record> & media, bool /*delta*/, uintmax_t extra_bytes = 0) {
     uintmax_t result = state_size;
     auto add = [&](uintmax_t n) {
         if (n > UINTMAX_MAX - result) { result = UINTMAX_MAX; }
         else { result += n; }
     };
+    add(extra_bytes); // speculative draft/aux trailer, when present
     add(256); // state + metadata fixed headers, including optional delta link
     if (n_tokens > UINTMAX_MAX / 8) { return UINTMAX_MAX; }
     add((uintmax_t) n_tokens * 8);

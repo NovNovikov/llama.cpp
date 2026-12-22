@@ -399,6 +399,27 @@ static bool task_can_split(const server_task & task, llama_context * ctx) {
 
 #include "server-auto-cache-index.h"
 #include "server-auto-model-files.h"
+#include "server-auto-spec-identity.h"
+#include "server-auto-spec-file.h"
+// A clean slot keeps its block margin. If the chosen RAM prefix has no matching
+// host carry (including a necessary rewind), prefer a verified pair at equal
+// depth or at most one block/64 tokens behind. Never rewind intact clean RAM.
+static constexpr bool auto_disk_wins(int disk, int ram, int block, bool unpaired) {
+    return (unpaired && ram > 0 && (int64_t)disk >= (int64_t)ram - (block < 64 ? block : 64)) ||
+           (int64_t)disk >= (int64_t)ram + block;
+}
+static_assert(auto_disk_wins(512, 512, 64, true) && !auto_disk_wins(511, 512, 64, false) &&
+             !auto_disk_wins(512, 512, 64, false) && auto_disk_wins(576, 512, 64, false) &&
+             auto_disk_wins(448, 512, 128, true) && !auto_disk_wins(447, 512, 128, true) &&
+             !auto_disk_wins(495, 512, 16, true), "unpaired replay is bounded and does not penalize clean RAM");
+static constexpr size_t auto_rollback_max_bytes = 16u << 20;
+static constexpr bool auto_small_rollback(size_t target, size_t draft) {
+    return target && target <= auto_rollback_max_bytes && draft <= auto_rollback_max_bytes - target;
+}
+static_assert(auto_small_rollback(auto_rollback_max_bytes - 1, 1) &&
+             !auto_small_rollback(auto_rollback_max_bytes, 1) &&
+             !auto_small_rollback(SIZE_MAX, 0) && !auto_small_rollback(0, 0), "bounded rollback policy");
+
 
 struct server_slot {
     std::shared_ptr<std::atomic_bool> auto_disk_checkpoint_published;
@@ -509,6 +530,10 @@ struct server_slot {
         if (cur == nullptr) {
             return false;
         }
+
+        // A legacy RAM prompt has no per-sequence draft carry. Its target KV can be
+        // reused as before, but it must not later be published as a proven disk pair.
+        if (spec) { cur->prompt.disk_prefix_valid = false; }
 
         const size_t n_tgt = llama_state_seq_get_data_ext(ctx_tgt, cur->data.main.data(), cur_size_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
         const size_t n_dft = ctx_dft ? llama_state_seq_get_data_ext(ctx_dft, cur->data.drft.data(), cur_size_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
@@ -820,6 +845,7 @@ struct server_slot {
         }
 
         if (n_cached < (size_t) prompt.n_tokens()) {
+            if (spec) { prompt.disk_prefix_valid = false; } // preemption rewind carries no matched host state
             prompt.tokens.keep_first(n_cached);
         }
 
@@ -1403,6 +1429,7 @@ struct server_slot {
         mem.seq_cp(id, other.id, -1, -1);
 
         other.prompt = prompt.clone();
+        if (spec) { other.prompt.disk_prefix_valid = false; } // KV copy does not clone speculative carry
     }
 
     void copy_state_to(server_slot & other) const {
@@ -1416,6 +1443,7 @@ struct server_slot {
         other.stats = stats;
 
         other.prompt = prompt.clone();
+        if (spec) { other.prompt.disk_prefix_valid = false; } // KV copy does not clone speculative carry
         other.init_sampler();
     }
 };
@@ -2412,6 +2440,12 @@ private:
 
         auto_identity_valid = params_base.slot_save_auto && auto_model_files_identity_hash(params_base, fp_model_files);
         auto_lora_valid = true;
+        auto_spec_layout = 0;
+        if (auto_identity_valid && spec && ctx_dft && common_speculative_disk_supported(spec.get())) {
+            if (!auto_spec_identity_hash(params_base, ctx_tgt, ctx_dft, common_speculative_disk_mode(spec.get()), auto_spec_layout)) {
+                auto_spec_layout = 0;
+            }
+        }
         fp_mmproj = 0;
         if (params_base.slot_save_auto && mctx && !mmproj_header_fingerprint(params_base.mmproj.path, fp_mmproj)) {
             SRV_WRN("%s", "auto disk checkpoints disabled: projector identity unavailable\n");
@@ -4938,6 +4972,7 @@ private:
             return;
         }
 
+        if (auto_spec_layout) { slot.prompt.disk_prefix_valid = false; } // normalizer shortened paired RAM
         slot.prompt.tokens.keep_first(n_keep);
         slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
 
@@ -6584,7 +6619,11 @@ private:
                                             n_past, n_keep_ram, disk_candidates.size());
 
                                     for (const auto & cand : disk_candidates) {
-                                        const auto result = auto_restore_into_slot(slot, cand, input_tokens, n_keep_ram);
+                                        // Prefer a verified pair at equal usable depth when live KV would be
+                                        // rewound without its host-side carry. Bound the replay cost for that unpaired RAM prefix.
+                                        const bool unpaired = auto_spec_layout && (!slot.prompt.disk_prefix_valid ||
+                                                (size_t)n_past < slot.prompt.tokens.size());
+                                        const auto result = auto_restore_into_slot(slot, cand, input_tokens, n_keep_ram, unpaired);
                                         if (result == auto_restore_result::loaded) {
                                             n_past = slot.prompt.tokens.get_common_prefix(input_tokens);
                                             fresh_disk_prefix = n_past;
@@ -6799,13 +6838,21 @@ private:
 
                         metrics.add_prompt_cached(n_past);
 
+                        if (auto_spec_layout && n_past > 0 && (size_t)n_past < slot.prompt.tokens.size()) {
+                            // Trimming target/draft KV does not rewind host-side MTP/DSpark carry.
+                            // Existing RAM reuse is unchanged; do not promote it to a paired disk state.
+                            slot.prompt.disk_prefix_valid = false;
+                        }
                         slot.prompt.tokens.keep_first(n_past);
-                        if (n_past == 0) { slot.prompt.disk_prefix_valid = true; }
+                        if (n_past == 0) {
+                            if (auto_spec_layout) { common_speculative_disk_clear(spec.get(), slot.id); }
+                            slot.prompt.disk_prefix_valid = true;
+                        }
 
                         // Explicit prefix captures also work for full-attention models that need no RAM rollback checkpoint.
                         // Keep the donor's block-aligned shared-system base and historical-assistant counting.
                         slot.semantic_disk_targets.clear();
-                        if (auto_cache_enabled() && slot.prompt.disk_prefix_valid && slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
+                        if (auto_cache_enabled() && slot.prompt.disk_prefix_valid && (!auto_spec_layout || !input_tokens.has_media()) && slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
                                 slot.task->params.cache_prompt && !slot.task->is_stateless() &&
                                 !slot.preempt_reprefill && slot.task->need_sampling() && slot.can_split() &&
                                 llama_get_causal_attn(ctx_tgt) && llama_get_memory(ctx_tgt) &&
@@ -7036,7 +7083,9 @@ private:
                         add_ok &= batch.add(slot.id,
                             cur_tok,
                             /* pos       = */ slot.prompt.tokens.pos_next(),
-                            /* output    = */ slot.need_embd(),
+                            /* output    = */ slot.need_embd() || (auto_spec_layout && !slot.semantic_disk_targets.empty() &&
+                                slot.prompt.n_tokens() + 1 == slot.semantic_disk_targets.front().first &&
+                                common_speculative_disk_shared_kv(spec.get())),
                             /* is_prompt = */ true);
                         slot.set_batch_decision(batch, slot.prompt.n_tokens());
                         slot.prompt.tokens.push_back(cur_tok);
@@ -7941,6 +7990,7 @@ private:
 
                         slot.mem.seq_rm(slot.id, ckpt.pos_max + 1, -1);
 
+                        if (auto_spec_layout) { slot.prompt.disk_prefix_valid = false; } // checkpoint restored KV, not host carry
                         slot.prompt.tokens.keep_first(ckpt.n_tokens);
                         common_sampler_copy(smpl_save.get(), slot.smpl.get());
 
@@ -8077,6 +8127,7 @@ private:
                 }
 
                 slot.mem.seq_rm(slot.id, ckpt.pos_max + 1, -1);
+                if (auto_spec_layout) { slot.prompt.disk_prefix_valid = false; } // stop rolled KV back before accepted carry
                 slot.prompt.tokens.keep_first(ckpt.n_tokens);
                 restored = true;
             } else {

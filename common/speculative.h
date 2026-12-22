@@ -126,6 +126,21 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t
 bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data);
 void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id, const std::vector<uint8_t> & data);
 
+// Typed auxiliary state for an automatically persisted, fully committed prefix.
+// Caller synchronizes target/draft engines and independently saves/verifies their
+// KV states. Captures/restore require matching draft position and variant; no
+// speculative proposal, sampler RNG or in-flight verification is resumed.
+bool common_speculative_disk_supported(const common_speculative * spec);
+common_speculative_type common_speculative_disk_mode(const common_speculative * spec);
+bool common_speculative_disk_shared_kv(const common_speculative * spec);
+bool common_speculative_disk_validate(const common_speculative * spec, llama_seq_id seq_id, llama_pos pos_max,
+                                     const std::vector<uint8_t> & data);
+bool common_speculative_disk_capture(common_speculative * spec, llama_seq_id seq_id, llama_pos pos_max,
+                                    std::vector<uint8_t> & data);
+bool common_speculative_disk_restore(common_speculative * spec, llama_seq_id seq_id, llama_pos pos_max,
+                                    const std::vector<uint8_t> & data);
+void common_speculative_disk_clear(common_speculative * spec, llama_seq_id seq_id);
+
 // print statistics about the speculative decoding
 void common_speculative_print_stats(const common_speculative * spec);
 

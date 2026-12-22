@@ -237,6 +237,15 @@ struct common_speculative_impl {
     // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
     virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
     virtual void set_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) {}
+
+    // Automatic checkpoint auxiliary state is stricter than the legacy/manual
+    // first-state-only API. A nonzero variant identifies a validated format.
+    virtual uint32_t disk_state_variant() const { return 0; }
+    virtual bool disk_shared_kv() const { return false; }
+    virtual bool disk_state_validate(llama_seq_id, llama_pos, const uint8_t *, size_t) const { return false; }
+    virtual bool disk_state_get(llama_seq_id, llama_pos, std::vector<uint8_t> &) { return false; }
+    virtual bool disk_state_set(llama_seq_id, llama_pos, const uint8_t *, size_t) { return false; }
+    virtual void disk_state_clear(llama_seq_id) {}
 };
 
 struct common_speculative_impl_draft_simple : public common_speculative_impl {
@@ -1036,6 +1045,11 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     // ref: https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/main/DeepSeek_V41_Tech_Report.pdf
     int32_t swa_bound = 0;
 
+    // A real zero-filled feature hole cannot be turned into an exact disk
+    // checkpoint merely because the draft endpoints are contiguous. Only a
+    // fresh text prefix or a previously validated disk restore establishes provenance.
+    std::vector<uint8_t> disk_gap;
+
     common_speculative_impl_draft_dflash(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH)
     {
@@ -1124,6 +1138,7 @@ protected:
 
         batch        = common_batch(ctx_dft);
         batch_inject = common_batch(ctx_dft);
+        disk_gap.assign(n_seq, 1);
 
         smpls.resize(n_seq);
         for (auto & s : smpls) {
@@ -1188,16 +1203,17 @@ protected:
             const char * env = getenv("LLAMA_DFLASH_NO_GAP_FILL");
             return env != nullptr && atoi(env) != 0;
         }();
+        auto * ctx_dft = params.ctx_dft;
         if (disabled) {
+            if (llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id) + 1 < target_pos) { disk_gap[seq_id] = 1; }
             return true;
         }
-
-        auto * ctx_dft = params.ctx_dft;
 
         const llama_pos p = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
         if (p + 1 >= target_pos) {
             return true;
         }
+        disk_gap[seq_id] = 1;
 
         const int32_t n_ubatch = (int32_t) llama_n_ubatch(ctx_dft);
         const std::vector<float> z((size_t) n_embd_enc, 0.0f);
@@ -1252,6 +1268,46 @@ protected:
 public:
     void sync() override {
         store_pending_context_features();
+    }
+
+    uint32_t disk_state_variant() const override {
+        if (type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) { return 1; }
+        if (type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2) { return 2; }
+        return 0; // derived implementations must explicitly opt in
+    }
+
+    bool disk_memory_ready(llama_seq_id seq_id, llama_pos pos) const {
+        if (seq_id < 0 || (size_t) seq_id >= n_seq || pos < 0 || pending_seq_id >= 0) { return false; }
+        auto * mem = llama_get_memory(params.ctx_dft);
+        const llama_pos lo = llama_memory_seq_pos_min(mem, seq_id);
+        const int32_t swa = llama_model_n_swa(llama_get_model(params.ctx_dft));
+        // memory_seq_pos_min/max guarantee a contiguous live position range.
+        // Full attention needs the entire prefix; SWA needs its complete live window.
+        const llama_pos required_lo = swa > 1 ? std::max<llama_pos>(0, pos - swa + 1) : 0;
+        return lo >= 0 && lo <= required_lo && llama_memory_seq_pos_max(mem, seq_id) == pos;
+    }
+
+    bool disk_prefix_ready(llama_seq_id seq_id, llama_pos pos) const {
+        return disk_memory_ready(seq_id, pos) && !disk_gap[seq_id];
+    }
+
+    void disk_state_clear(llama_seq_id seq_id) override {
+        if (seq_id >= 0 && (size_t) seq_id < n_seq) { disk_gap[seq_id] = 1; }
+    }
+
+    bool disk_state_get(llama_seq_id seq_id, llama_pos pos, std::vector<uint8_t> & out) override {
+        out.clear();
+        return disk_prefix_ready(seq_id, pos);
+    }
+
+    bool disk_state_validate(llama_seq_id seq_id, llama_pos pos, const uint8_t *, size_t size) const override {
+        return seq_id >= 0 && (size_t) seq_id < n_seq && pos >= 0 && size == 0;
+    }
+
+    bool disk_state_set(llama_seq_id seq_id, llama_pos pos, const uint8_t *, size_t size) override {
+        if (size != 0 || !disk_memory_ready(seq_id, pos)) { return false; }
+        disk_gap[seq_id] = 0;
+        return true;
     }
 
     ~common_speculative_impl_draft_dflash() override {
@@ -1327,6 +1383,13 @@ public:
                 continue;
             }
             const int32_t n_rows = i_batch_end[seq_id] - i_batch_beg[seq_id] + 1;
+            if (has_tokens && batch_in.tokens[i_batch_beg[seq_id]].pos[0] == 0) { disk_gap[seq_id] = 0; }
+            if (has_embeddings) { disk_gap[seq_id] = 1; }
+            for (int32_t i = i_batch_beg[seq_id] + 1; i <= i_batch_end[seq_id]; ++i) {
+                if (batch_in.tokens[i].seq_id != seq_id || batch_in.tokens[i].pos[0] != batch_in.tokens[i-1].pos[0] + 1) {
+                    disk_gap[seq_id] = 1;
+                }
+            }
 
             // an M-RoPE image pins all its rows to one position, so a windowed draft
             // cache cannot free cells for it - skip it, the draft can jump over the gap
@@ -1590,6 +1653,10 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
             /* .nextn_masked     = */ !has_markov_context,
         });
     }
+
+    // The basic implementation needs only draft KV. Markov-context variants
+    // also need the host feature ring, which has no validated disk codec.
+    uint32_t disk_state_variant() const override { return has_markov_context ? 0 : 3; }
 
     ~common_speculative_impl_draft_dspark() override {
         if (read_draws) {
@@ -1897,6 +1964,10 @@ struct common_speculative_impl_inkling2_dspark final : public common_speculative
         context_pos.assign((size_t) n_seq * context_rows, -1);
         init({ block_size - 1, false, true, false });
     }
+
+    // Inkling2 uses a different feature ring. Keep its automatic checkpoints
+    // disabled until a native paired save/restore test covers this implementation.
+    uint32_t disk_state_variant() const override { return 0; }
 
 protected:
     void store_context_features(llama_seq_id seq_id, int32_t n_chunk) override {
@@ -2529,6 +2600,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     // The last h-row of one process() call needs the first token of the NEXT
     // call to pair with, so it's stashed here until that next call fires.
     std::vector<std::vector<float>> pending_h;   // [n_seq][n_embd]
+    std::vector<llama_pos> pending_pos;          // provenance of pending_h for automatic disk saves
+    std::vector<llama_pos> verify_pos_first;    // position of the first verification h-row
 
     std::vector<int32_t> i_batch_beg;
     std::vector<int32_t> i_batch_end;
@@ -2685,6 +2758,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         this->n_max = this->params.n_max;
 
         pending_h.assign(n_seq, std::vector<float>(n_embd, 0.0f));
+        pending_pos.assign(n_seq, -1);
+        verify_pos_first.assign(n_seq, -1);
 
         i_last.assign(n_seq, -1);
         i_batch_beg.assign(n_seq, -1);
@@ -2790,6 +2865,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             if (i_batch_beg[seq_id] >= 0 && batch_in.tokens[i_batch_beg[seq_id]].pos[0] == 0) {
                 std::fill(pending_h[seq_id].begin(), pending_h[seq_id].end(), 0.0f);
+                pending_pos[seq_id] = -1;
             }
         }
 
@@ -2895,6 +2971,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             const int32_t n_rows = i_batch_end[seq_id] - i_batch_beg[seq_id] + 1;
             if (is_mem_shared && !batch_in.tokens[i_batch_end[seq_id]].output) {
                 verify_h_rows[seq_id] = 0;
+                pending_pos[seq_id] = -1; // do not claim a stale earlier row as current
                 continue;
             }
 
@@ -2906,6 +2983,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             const int32_t h_offset = is_mem_shared && !all_rows_output ? i_batch_end[seq_id] : i_batch_beg[seq_id];
 
             verify_h_rows[seq_id] = h_rows;
+            verify_pos_first[seq_id] = batch_in.tokens[h_offset].pos[0];
+            pending_pos[seq_id] = batch_in.tokens[h_offset + h_rows - 1].pos[0];
 
             if (dev_rows && h_rows <= MTP_VERIFY_ROWS_READ_ALL && mtp_async_hrows_enabled()) {
                 // a verify-sized batch: read all its rows at once, so accept() copies on the host instead of
@@ -2922,7 +3001,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                         finish_target_read();
                     }
                 }
-                llama_get_embeddings_nextn_rows(ctx_tgt, h_offset, h_rows, verify_h[seq_id].data());
+                if (!llama_get_embeddings_nextn_rows(ctx_tgt, h_offset, h_rows, verify_h[seq_id].data())) {
+                    pending_pos[seq_id] = verify_pos_first[seq_id] = -1;
+                    verify_h_rows[seq_id] = 0;
+                    return false;
+                }
                 std::memcpy(pending_h[seq_id].data(),
                         verify_h[seq_id].data() + (size_t) (h_rows - 1) * n_embd, row_bytes);
                 continue;
@@ -2941,7 +3024,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                         finish_target_read();
                     }
                 }
-                llama_get_embeddings_nextn_rows(ctx_tgt, h_offset + h_rows - 1, 1, pending_h[seq_id].data());
+                if (!llama_get_embeddings_nextn_rows(ctx_tgt, h_offset + h_rows - 1, 1, pending_h[seq_id].data())) {
+                    pending_pos[seq_id] = verify_pos_first[seq_id] = -1;
+                    verify_h_rows[seq_id] = 0;
+                    return false;
+                }
                 continue;
             }
 
@@ -2949,6 +3036,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             for (int32_t i = 0; i < h_rows; ++i) {
                 const float * h = llama_get_embeddings_nextn_ith(ctx_tgt, h_offset + i);
+                if (!h) {
+                    pending_pos[seq_id] = verify_pos_first[seq_id] = -1;
+                    verify_h_rows[seq_id] = 0;
+                    return false;
+                }
                 std::memcpy(verify_h[seq_id].data() + (size_t) i * n_embd, h, row_bytes);
             }
 
@@ -3158,15 +3250,61 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
 
         const int32_t i_h = std::min<int32_t>(n_accepted, n_rows - 1);
+        pending_pos[seq_id] = verify_pos_first[seq_id] < 0 ? -1 : verify_pos_first[seq_id] + i_h;
         if (dev_rows && verify_row0[seq_id] >= 0) {
             // process() already fetched the last row
             if (i_h != n_rows - 1) {
-                llama_get_embeddings_nextn_rows(params.ctx_tgt, verify_row0[seq_id] + i_h, 1, pending_h[seq_id].data());
+                if (!llama_get_embeddings_nextn_rows(params.ctx_tgt, verify_row0[seq_id] + i_h, 1, pending_h[seq_id].data())) {
+                    pending_pos[seq_id] = -1;
+                }
             }
             return;
         }
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
         std::memcpy(pending_h[seq_id].data(), verify_h[seq_id].data() + (size_t) i_h * n_embd, row_bytes);
+    }
+
+    uint32_t disk_state_variant() const override { return is_mem_shared ? 8 : (chain_heads ? 7 : 6); }
+    bool disk_shared_kv() const override { return is_mem_shared; }
+
+    bool disk_state_validate(llama_seq_id seq_id, llama_pos pos, const uint8_t * data, size_t size) const override {
+        if (seq_id < 0 || (size_t) seq_id >= n_seq || pos < 0 || size != (size_t) n_embd * sizeof(float)) { return false; }
+        for (size_t i = 0; i < (size_t) n_embd; ++i) {
+            float value;
+            std::memcpy(&value, data + i * sizeof(float), sizeof(float));
+            if (!std::isfinite(value)) { return false; }
+        }
+        return true;
+    }
+
+    bool disk_state_get(llama_seq_id seq_id, llama_pos pos, std::vector<uint8_t> & out) override {
+        if (seq_id < 0 || (size_t) seq_id >= n_seq || pending_pos[seq_id] != pos || pos < 0 ||
+            llama_memory_seq_pos_max(llama_get_memory(params.ctx_dft), seq_id) != pos ||
+            !std::all_of(pending_h[seq_id].begin(), pending_h[seq_id].end(), [](float x){ return std::isfinite(x); })) { return false; }
+        return get_state(seq_id, out);
+    }
+
+    bool disk_state_set(llama_seq_id seq_id, llama_pos pos, const uint8_t * data, size_t size) override {
+        if (seq_id < 0 || (size_t) seq_id >= n_seq || pos < 0 || size != (size_t) n_embd * sizeof(float) ||
+            llama_memory_seq_pos_max(llama_get_memory(params.ctx_dft), seq_id) != pos) { return false; }
+        std::vector<float> row(n_embd);
+        std::memcpy(row.data(), data, size);
+        if (!std::all_of(row.begin(), row.end(), [](float x){ return std::isfinite(x); })) { return false; }
+        disk_state_clear(seq_id);
+        pending_h[seq_id] = std::move(row);
+        pending_pos[seq_id] = pos;
+        return true;
+    }
+
+    void disk_state_clear(llama_seq_id seq_id) override {
+        if (seq_id < 0 || (size_t) seq_id >= n_seq) { return; }
+        std::fill(pending_h[seq_id].begin(), pending_h[seq_id].end(), 0.0f);
+        pending_pos[seq_id] = -1;
+        verify_h[seq_id].clear();
+        verify_h_rows[seq_id] = 0;
+        verify_pos_first[seq_id] = -1;
+        verify_row0[seq_id] = -1;
+        i_last[seq_id] = -1;
     }
 
     bool get_state(llama_seq_id seq_id, std::vector<uint8_t> & data) const override {
@@ -3190,6 +3328,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             return;
         }
         std::memcpy(pending_h[seq_id].data(), data.data(), row_bytes);
+        pending_pos[seq_id] = -1; // legacy/manual carry has no position tag
     }
 };
 
@@ -4886,6 +5025,71 @@ void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id
     for (auto & impl : spec->impls) {
         impl->set_state(seq_id, data);
     }
+}
+
+bool common_speculative_disk_supported(const common_speculative * spec) {
+    return spec && spec->impls.size() == 1 && spec->impls[0]->disk_state_variant() != 0 &&
+           spec->ext_max == 0 && spec->synth_probs.empty();
+}
+
+common_speculative_type common_speculative_disk_mode(const common_speculative * spec) {
+    return common_speculative_disk_supported(spec) ? spec->impls[0]->type : COMMON_SPECULATIVE_TYPE_NONE;
+}
+
+bool common_speculative_disk_shared_kv(const common_speculative * spec) {
+    return common_speculative_disk_supported(spec) && spec->impls[0]->disk_shared_kv();
+}
+
+static constexpr uint32_t SPEC_DISK_MAGIC = 0x31505344; // DSP1
+static constexpr size_t SPEC_DISK_HEADER = 4 * sizeof(uint32_t);
+
+bool common_speculative_disk_capture(common_speculative * spec, llama_seq_id seq_id, llama_pos pos_max,
+                                    std::vector<uint8_t> & data) {
+    data.clear();
+    if (!common_speculative_disk_supported(spec) || seq_id < 0 || (size_t) seq_id >= spec->dparams.size() ||
+        pos_max < 0 || spec->dparams[seq_id].drafting) { return false; }
+    auto & impl = *spec->impls[0];
+    impl.sync();
+    std::vector<uint8_t> body;
+    if (!impl.disk_state_get(seq_id, pos_max, body)) { return false; }
+    const uint32_t header[] = { SPEC_DISK_MAGIC, 1, impl.disk_state_variant(), (uint32_t) pos_max };
+    data.resize(sizeof(header) + body.size());
+    std::memcpy(data.data(), header, sizeof(header));
+    if (!body.empty()) { std::memcpy(data.data() + sizeof(header), body.data(), body.size()); }
+    return true;
+}
+
+bool common_speculative_disk_validate(const common_speculative * spec, llama_seq_id seq_id, llama_pos pos_max,
+                                     const std::vector<uint8_t> & data) {
+    if (!common_speculative_disk_supported(spec) || seq_id < 0 || (size_t) seq_id >= spec->dparams.size() ||
+        pos_max < 0 || data.size() < SPEC_DISK_HEADER) { return false; }
+    const auto & impl = *spec->impls[0];
+    uint32_t header[4];
+    std::memcpy(header, data.data(), sizeof(header));
+    if (header[0] != SPEC_DISK_MAGIC || header[1] != 1 || header[2] != impl.disk_state_variant() ||
+        header[3] != (uint32_t) pos_max) { return false; }
+    return impl.disk_state_validate(seq_id, pos_max, data.data() + sizeof(header), data.size() - sizeof(header));
+}
+
+bool common_speculative_disk_restore(common_speculative * spec, llama_seq_id seq_id, llama_pos pos_max,
+                                    const std::vector<uint8_t> & data) {
+    if (!common_speculative_disk_validate(spec, seq_id, pos_max, data)) { return false; }
+    auto & impl = *spec->impls[0];
+    impl.sync();
+    if (!impl.disk_state_set(seq_id, pos_max, data.data() + SPEC_DISK_HEADER, data.size() - SPEC_DISK_HEADER)) { return false; }
+    spec->impl_last[seq_id] = nullptr;
+    spec->dparams[seq_id] = {};
+    if ((size_t) seq_id < spec->ext.size()) { spec->ext[seq_id] = {}; }
+    return true;
+}
+
+void common_speculative_disk_clear(common_speculative * spec, llama_seq_id seq_id) {
+    if (!spec || seq_id < 0 || (size_t) seq_id >= spec->dparams.size()) { return; }
+    common_speculative_sync(spec);
+    for (auto & impl : spec->impls) { impl->disk_state_clear(seq_id); }
+    spec->impl_last[seq_id] = nullptr;
+    spec->dparams[seq_id] = {};
+    if ((size_t) seq_id < spec->ext.size()) { spec->ext[seq_id] = {}; }
 }
 
 void common_speculative_print_stats(const common_speculative * spec) {

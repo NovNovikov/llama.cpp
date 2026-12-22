@@ -3,6 +3,7 @@
     // Default-constructed: empty and untouched when the feature is OFF (invariant 1).
     // `cur_fp` is the live model fingerprint, computed once at load (only when enabled).
     uint64_t fp_model_files = 0;
+    uint64_t auto_spec_layout = 0; // zero keeps the exact stage-one storage format and namespace
     bool auto_identity_valid = false; // set from the actual loaded files
     bool auto_lora_valid = true;     // changed by the server loop, never queried by the writer
     auto_cache_index auto_idx;
@@ -63,6 +64,8 @@
         std::vector<server_media_record> media;
         uint64_t prefix_hash = 0;
         std::vector<uint8_t> state_data;
+        auto_spec_file_identity spec_id{};
+        std::vector<uint8_t> draft_state, spec_aux;
         std::shared_ptr<std::atomic_bool> historical_published;
         bool have_parent = false;
         uint64_t parent_id = 0;
@@ -80,15 +83,17 @@
     // any work (no scan, no hash, no alloc). This is invariant 1 — the first
     // statement of every auto_* hook is `if (!auto_cache_enabled()) return;`.
     bool auto_cache_enabled() const {
-        // This cache stores the target sequence only, not a separately evolving draft state.
+        // Speculative snapshots are admitted only with a registered, restorable runtime and a matched paired identity.
         return params_base.slot_save_auto && !params_base.slot_save_path.empty() && ctx_tgt && model_tgt &&
                auto_identity_valid && auto_lora_valid && ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_NO && llama_get_causal_attn(ctx_tgt) &&
-               !spec && !ctx_dft && !llama_model_has_encoder(model_tgt) && (mctx == nullptr || fp_mmproj != 0);
+               ((!spec && !ctx_dft) || auto_spec_layout != 0) && !llama_model_has_encoder(model_tgt) && (mctx == nullptr || fp_mmproj != 0);
     }
 
     bool auto_publish_snapshot(auto_snapshot_job && job) {
         slot_save_store_lock store_lock(params_base.slot_save_path);
-        const uintmax_t bytes = slot_save_estimate_unit_bytes(job.state_data.size(), job.toks.size(), job.media, job.have_parent);
+        const bool paired = job.spec_id.mode != 0;
+        const uintmax_t bytes = slot_save_estimate_unit_bytes(job.state_data.size(), job.toks.size(), job.media, job.have_parent,
+                paired ? auto_spec_file_extra_bytes(job.draft_state.size(), job.spec_aux.size()) : 0);
         if (!store_lock.ok() || !slot_save_reserve(params_base.slot_save_path, params_base.slot_save_max_count,
                 params_base.slot_save_max_bytes, job.fname, bytes, job.parent_id, job.parent_hi)) {
             SRV_WRN("auto-save: no safe disk reservation for %zu tokens; continuing without this checkpoint\n", job.toks.size());
@@ -101,7 +106,11 @@
 
         const size_t nwrite = llama_state_seq_save_file_data(
             tmp.c_str(), job.state_data.data(), job.state_data.size(), job.toks.data(), job.toks.size());
-        if (nwrite == 0) {
+        uint64_t target_hash = 0;
+        size_t native_bytes = 0;
+        if (nwrite == 0 || (paired && (!auto_spec_file_target_digest(job.state_data, job.toks, target_hash, native_bytes) ||
+                native_bytes != nwrite || !auto_spec_file_append(tmp, native_bytes, job.spec_id, job.draft_state,
+                        job.spec_aux, target_hash)))) {
             std::error_code ec;
             std::filesystem::remove(tmp, ec);
             SRV_WRN("auto-save: background snapshot write failed for slot %d\n", job.slot_id);
@@ -395,7 +404,9 @@
         h = auto_hash_mix64(h,fp.fp_n_ctx); h=auto_hash_mix64(h,fp.fp_block);
         h = auto_hash_mix64(h,fp.fp_yarn_ext); h=auto_hash_mix64(h,fp.fp_yarn_attn);
         h = auto_hash_mix64(h,fp.fp_yarn_beta_fast); h=auto_hash_mix64(h,fp.fp_yarn_beta_slow);
-        h = auto_hash_mix64(h,fp.fp_yarn_orig_ctx); fp.fp_model=h;
+        h = auto_hash_mix64(h,fp.fp_yarn_orig_ctx);
+        if (auto_spec_layout) { h = auto_hash_mix64(auto_hash_mix64(h, 0x5350454350414952ull), auto_spec_layout); }
+        fp.fp_model=h;
         return fp;
     }
 
@@ -433,11 +444,17 @@
                 version == SLOT_META_VERSION_STATE_ABI_SAFE_MEDIA_NODE);
     }
 
+    bool auto_pair_shape_ok(const std::string & path, uint64_t id, uint32_t count) const {
+        if (!auto_spec_layout) { return true; }
+        auto_spec_file_info info{};
+        return auto_spec_file_probe(path, auto_spec_id(count, id), auto_draft_limit(), auto_aux_limit, info);
+    }
+
     bool auto_parent_chain_usable(const std::string & tip, uint64_t id, uint32_t count) {
         std::string path = auto_parent_state_filename(id, count);
         if (path != tip) { return false; } // the same link must resolve identically at restore time
         for (size_t depth = 0; depth < 4096; ++depth) {
-            if (auto_payload_rejected(path)) { return false; }
+            if (auto_payload_rejected(path) || !auto_pair_shape_ok(path, id, count)) { return false; }
             model_fp fp; llama_tokens toks;
             uint64_t parent = 0; uint32_t lo = 0, hi = 0, version = 0;
             if (!auto_payload_stat(path) || !slot_meta_read(path, fp, toks, &parent, &lo, &hi, nullptr, &version) ||
@@ -445,6 +462,7 @@
             if (!parent && !lo) { return true; }
             if (!parent || !lo || lo >= count || !auto_can_restore_delta(version)) { return false; }
             count = lo;
+            id = parent;
             path = auto_parent_state_filename(parent, lo);
         }
         return false;
@@ -651,11 +669,77 @@
         auto_index_drop_missing_locked();
     }
 
+    static constexpr size_t auto_aux_limit = 64u << 20;
+
+    size_t auto_draft_limit() const {
+        if (common_speculative_disk_shared_kv(spec.get())) { return 0; }
+        // Native serialization adds layout + cell position/sequence tables to the KV buffers.
+        const uint64_t kv = llama_memory_size_bytes(llama_get_memory(ctx_dft));
+        const uint64_t metadata = (uint64_t)llama_n_ctx(ctx_dft)*128 + (8u << 20);
+        return (size_t) (kv > SIZE_MAX - std::min<uint64_t>(metadata, SIZE_MAX) ? SIZE_MAX : kv + metadata);
+    }
+
+    auto_spec_file_identity auto_spec_id(size_t count, uint64_t prefix_hash) const {
+        return {(uint32_t) common_speculative_disk_mode(spec.get()), (uint32_t)count, auto_spec_layout, prefix_hash,
+                common_speculative_disk_shared_kv(spec.get()) ? AUTO_SPEC_FILE_SHARED_DRAFT : 0u};
+    }
+
+    void auto_spec_sync() {
+        common_speculative_sync(spec.get());
+        llama_synchronize(ctx_tgt);
+        if (ctx_dft != ctx_tgt) { llama_synchronize(ctx_dft); }
+    }
+
+    static bool auto_read_seq_bytes(llama_context * ctx, int id, size_t limit, std::vector<uint8_t> & buf) {
+        const size_t size = llama_state_seq_get_size_ext(ctx, id, LLAMA_STATE_SEQ_FLAGS_NONE);
+        if (!size || size > limit) { return false; }
+        buf.resize(size);
+        return llama_state_seq_get_data_ext(ctx, buf.data(), size, id, LLAMA_STATE_SEQ_FLAGS_NONE) == size;
+    }
+
+    static bool auto_install_seq_bytes(llama_context * ctx, int id, const std::vector<uint8_t> & buf) {
+        return !buf.empty() && llama_state_seq_set_data_ext(ctx, buf.data(), buf.size(), id, LLAMA_STATE_SEQ_FLAGS_NONE) == buf.size();
+    }
+
+    // Borrowed KV belongs to the target, not to two independently restorable sequences.
+    void auto_spec_clear(server_slot & slot) {
+        llama_memory_seq_rm(llama_get_memory(ctx_tgt), slot.id, -1, -1);
+        if (!common_speculative_disk_shared_kv(spec.get())) {
+            llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
+        }
+        common_speculative_disk_clear(spec.get(), slot.id);
+        slot.prompt.clear();
+    }
+
+    // Prevalidation covers intact RAM regardless of size. In addition keep a *small* reversible
+    // copy for the remaining failure mode (native loader refuses a structurally valid stream).
+    // No disk spill or multi-GiB backup on every hit; above this cap backend failure re-prefills cold.
+    struct auto_hot_rollback {
+        server_prompt prompt;
+        std::vector<uint8_t> target, draft, aux;
+        llama_pos pos = -1;
+        bool valid = false;
+    };
+    void auto_maybe_backup(const server_slot & slot, int n_keep_mem, auto_hot_rollback & rb) {
+        if (n_keep_mem <= 0 || slot.prompt.tokens.empty()) { return; }
+        const bool shared = common_speculative_disk_shared_kv(spec.get());
+        const size_t t = llama_state_seq_get_size_ext(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
+        const size_t d = shared ? 0 : llama_state_seq_get_size_ext(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
+        if (!auto_small_rollback(t, d)) { return; }
+        rb.pos = slot.prompt.tokens.pos_next() - 1;
+        if (!common_speculative_disk_capture(spec.get(), slot.id, rb.pos, rb.aux) ||
+                rb.aux.size() > auto_rollback_max_bytes - t - d ||
+                !auto_read_seq_bytes(ctx_tgt, slot.id, t, rb.target) ||
+                (!shared && !auto_read_seq_bytes(ctx_dft, slot.id, d, rb.draft))) { return; }
+        rb.prompt = slot.prompt.clone();
+        rb.valid = true;
+    }
+
     // Compose the root and its delta chain, checking each file's embedded token IDs
     // against the same live prefix as the sidecar. A bad mid-chain read invalidates
     // resident KV; callers fall back to another candidate or a cold prefill.
     bool do_slot_restore(server_slot & slot, const std::vector<std::string> & paths,
-                         const server_tokens & request, size_t count) {
+                         const server_tokens & request, size_t count, const std::vector<auto_spec_file_info> * infos = nullptr) {
         try {
             if (paths.empty() || !count || count > (size_t)slot.n_ctx || count >= request.size()) {
                 return false;
@@ -668,23 +752,23 @@
                 uint64_t node = 0; uint32_t expected = 0;
                 if (!slot_save_parse_node_id(paths[i], node, expected) || expected <= prev || expected > count ||
                     auto_payload_rejected(paths[i])) {
-                    slot.prompt_clear();
+                    if (!infos) { slot.prompt_clear(); }
                     return false;
                 }
                 const auto before = auto_payload_stat(paths[i]);
                 // The exact rejected link is invalid, not necessarily its child or other branches.
-                if (!llama_state_seq_load_file_ext(ctx_tgt, paths[i].c_str(), slot.id,
-                        i ? LLAMA_STATE_SEQ_FLAGS_NO_CLEAR : 0, header.data(), header.size(), &n) ||
-                    n != expected || !std::equal(header.begin(),header.begin()+n,ids.begin()) ||
+                const size_t nread = llama_state_seq_load_file_ext(ctx_tgt, paths[i].c_str(), slot.id,
+                        i ? LLAMA_STATE_SEQ_FLAGS_NO_CLEAR : 0, header.data(), header.size(), &n);
+                if (!nread || (infos && nread != (*infos)[i].target_bytes) || n != expected || !std::equal(header.begin(),header.begin()+n,ids.begin()) ||
                     llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id) != request.pos_next(n) - 1) {
                     auto_payload_reject(paths[i], before);
-                    slot.prompt_clear();
+                    if (!infos) { slot.prompt_clear(); }
                     return false;
                 }
                 prev = n;
             }
             if (prev != count || llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id) != request.pos_next(count) - 1) {
-                slot.prompt_clear();
+                if (!infos) { slot.prompt_clear(); }
                 return false;
             }
             // Metadata only: prompt_clear() also erases KV and would undo the restore.
@@ -695,7 +779,7 @@
             return true;
         } catch (const std::exception & exc) {
             SLT_WRN(slot, "auto-restore: discarded inconsistent state: %s\n", exc.what());
-            slot.prompt_clear();
+            if (!infos) { slot.prompt_clear(); }
             return false;
         }
     }
@@ -705,12 +789,14 @@
     // Verify persisted tokens, media identity and fingerprint before touching the slot.
     // Rejection preserves RAM; a failed load after clearing the resident KV does not.
     auto_restore_result auto_restore_into_slot(server_slot & slot, const auto_cache_entry & cand,
-                               const server_tokens & req, int n_keep_mem) {
-        // Disk snapshots contain target KV only. The draft KV and speculative
-        // carry state cannot be reconstructed from them, so fall through to a
-        // normal prompt evaluation when speculation is active.
-        if (slot.can_speculate()) {
-            return auto_restore_result::rejected;
+                               const server_tokens & req, int n_keep_mem, bool unpaired) {
+        if ((slot.can_speculate() && !auto_spec_layout) || (auto_spec_layout && req.has_media())) { return auto_restore_result::rejected; }
+        // Hold the writer lock across all opens for this paired transaction. A peer replacing
+        // the deterministic name between byte verification and native load must not mix two states.
+        std::unique_ptr<slot_save_store_lock> read_lock;
+        if (auto_spec_layout) {
+            read_lock = std::make_unique<slot_save_store_lock>(params_base.slot_save_path);
+            if (!read_lock->ok()) { return auto_restore_result::rejected; }
         }
         if (auto_payload_rejected(cand.state_path)) { return auto_restore_result::rejected; }
 
@@ -827,7 +913,7 @@
         // MARGIN gate (invariant 5): only pay a multi-GB load if disk strictly beats the
         // usable in-memory resume point by at least one block — never compare against
         // a FULL-model raw LCP that cannot be rewound to the divergence.
-        if (n_keep_disk < n_keep_mem + B) {
+        if (!auto_disk_wins(n_keep_disk, n_keep_mem, B, unpaired)) {
             SLT_INF(slot, "auto-restore: disk candidate rejected (usable RAM prefix %d is within one block of disk %d)\n",
                     n_keep_mem, n_keep_disk);
             return auto_restore_result::rejected;
@@ -913,11 +999,66 @@
             // chain is tip..root; reverse to root..tip (position order) for the compose load.
             std::reverse(chain.begin(), chain.end());
         }
-        slot.prompt_clear();
-        if (!do_slot_restore(slot, chain, req, disk_toks.size())) {
-            SLT_WRN(slot, "auto-restore: disk load failed after clearing resident KV, file=%s\n",
-                    cand.state_path.c_str());
-            return auto_restore_result::slot_lost;
+        if (auto_spec_layout) {
+            auto_hot_rollback rollback;
+            bool mutated = false;
+            try {
+                std::vector<uint8_t> draft, aux;
+                std::vector<auto_spec_file_info> infos(chain.size());
+                const size_t lim = auto_draft_limit();
+                for (size_t i = 0; i < chain.size(); ++i) {
+                    const auto generation = auto_payload_stat(chain[i]);
+                    uint64_t hash = 0;
+                    uint32_t count = 0;
+                    if (!slot_save_parse_node_id(chain[i], hash, count)) { return auto_restore_result::rejected; }
+                    const auto id = auto_spec_id(count, hash);
+                    const bool ok = i+1 == chain.size()
+                            ? auto_spec_file_read(chain[i], id, lim, auto_aux_limit, infos[i], draft, aux)
+                            : auto_spec_file_verify(chain[i], id, lim, auto_aux_limit, infos[i]);
+                    if (!ok) {
+                        auto_payload_reject(chain[i], generation);
+                        return auto_restore_result::rejected;
+                    }
+                }
+                const auto pos = req.pos_next(disk_toks.size()) - 1;
+                if (!common_speculative_disk_validate(spec.get(), slot.id, pos, aux)) {
+                    auto_payload_reject(cand.state_path, auto_payload_stat(cand.state_path));
+                    return auto_restore_result::rejected;
+                }
+                auto_spec_sync();
+                auto_maybe_backup(slot, n_keep_mem, rollback);
+                mutated = true;
+                auto_spec_clear(slot);
+                if (!do_slot_restore(slot, chain, req, disk_toks.size(), &infos)) {
+                    throw std::runtime_error("native target/draft/carry restore refused");
+                }
+                if ((!common_speculative_disk_shared_kv(spec.get()) && !auto_install_seq_bytes(ctx_dft, slot.id, draft)) ||
+                        !common_speculative_disk_restore(spec.get(), slot.id, pos, aux)) {
+                    auto_payload_reject(cand.state_path, auto_payload_stat(cand.state_path));
+                    throw std::runtime_error("native target/draft/carry restore refused");
+                }
+                SLT_INF(slot, "auto-restore: accepted paired speculative state mode=%u, draft=%zu, aux=%zu, pos=%d\n",
+                        (unsigned)common_speculative_disk_mode(spec.get()), draft.size(), aux.size(), (int)pos);
+            } catch (const std::exception & exc) {
+                if (!mutated) { return auto_restore_result::rejected; }
+                auto_spec_clear(slot);
+                if (rollback.valid && auto_install_seq_bytes(ctx_tgt, slot.id, rollback.target) &&
+                        (common_speculative_disk_shared_kv(spec.get()) || auto_install_seq_bytes(ctx_dft, slot.id, rollback.draft)) &&
+                        common_speculative_disk_restore(spec.get(), slot.id, rollback.pos, rollback.aux)) {
+                    slot.prompt = std::move(rollback.prompt);
+                    SLT_WRN(slot, "auto-restore: %s; restored original live sequence\n", exc.what());
+                    return auto_restore_result::rejected;
+                }
+                auto_spec_clear(slot);
+                SLT_WRN(slot, "auto-restore: %s; cleared target, draft and carry; retry or prefill cold\n", exc.what());
+                return auto_restore_result::slot_lost;
+            }
+        } else {
+            slot.prompt_clear();
+            if (!do_slot_restore(slot, chain, req, disk_toks.size())) {
+                SLT_WRN(slot, "auto-restore: disk load failed after clearing resident KV, file=%s\n", cand.state_path.c_str());
+                return auto_restore_result::slot_lost;
+            }
         }
         // do_slot_restore loaded the snapshot. The gates above allow only whole-prefix
         // snapshots (any model), so the existing regenerate / suffix-reuse path takes over
@@ -950,7 +1091,7 @@
     }
 
     bool auto_save_slot_impl(server_slot & slot, size_t prefix_tokens, bool queue_background, bool historical) {
-        if (!auto_cache_enabled() || !slot.prompt.disk_prefix_valid) { return false; }
+        if (!auto_cache_enabled() || !slot.prompt.disk_prefix_valid || (auto_spec_layout && slot.prompt.tokens.has_media())) { return false; }
         // A persisted state describes precisely the same live KV prefix as its token list.
         // Never relabel a partially cancelled prefill or a final, not-yet-decoded sample.
         if (slot.prompt.tokens.empty() ||
@@ -970,7 +1111,7 @@
         // the generative check (COMPLETION/INFILL only). Media identity is extracted per request;
         // an identity-less placeholder can never be verified later and is therefore not persisted.
         const auto & wtask = slot.task ? slot.task : slot.task_prev;
-        if (!wtask || !wtask->need_sampling() || wtask->is_stateless() || slot.preempt_is_out() || slot.preempt_reprefill || !wtask->params.cache_prompt) {
+        if (!wtask || (auto_spec_layout && wtask->tokens.has_media()) || !wtask->need_sampling() || wtask->is_stateless() || slot.preempt_is_out() || slot.preempt_reprefill || !wtask->params.cache_prompt) {
             return false;
         }
         // The fingerprint captures the GLOBAL LoRA set; refuse to persist a snapshot taken under a
@@ -1032,7 +1173,7 @@
                     model_fp fp; llama_tokens disk_tokens; std::vector<server_media_record> disk_media;
                     uint64_t parent = 0; uint32_t lo = 0;
                     std::error_code ec;
-                    if (c.n_tokens != toks.size() || auto_payload_rejected_locked(c.state_path) || !std::filesystem::is_regular_file(c.state_path, ec) ||
+                    if (c.n_tokens != toks.size() || !auto_pair_shape_ok(c.state_path, prefix_hash, c.n_tokens) || auto_payload_rejected_locked(c.state_path) || !std::filesystem::is_regular_file(c.state_path, ec) ||
                         !slot_meta_read(c.state_path, fp, disk_tokens, &parent, &lo, nullptr, &disk_media) ||
                         !(fp == cur_fp) || parent || lo || disk_tokens != toks || disk_media.size() != media.size()) { continue; }
                     bool match = true;
@@ -1133,6 +1274,18 @@
             job.have_parent = have_parent;
             job.parent_id = parent_id;
             job.parent_hi = parent_hi;
+            if (auto_spec_layout) {
+                auto_spec_sync();
+                const auto pos = slot.prompt.tokens.pos_next() - 1;
+                job.spec_id = auto_spec_id(job.toks.size(), prefix_hash);
+                if (!common_speculative_disk_capture(spec.get(), slot.id, pos, job.spec_aux) ||
+                        job.spec_aux.size() > auto_aux_limit ||
+                        (!common_speculative_disk_shared_kv(spec.get()) &&
+                            !auto_read_seq_bytes(ctx_dft, slot.id, auto_draft_limit(), job.draft_state))) {
+                    SLT_WRN(slot, "auto-save: no complete speculative state at pos=%d; skipped\n", (int)pos);
+                    return false;
+                }
+            }
             job.state_data.resize(state_size);
             const size_t ncopy = have_parent
                 ? llama_state_seq_get_data_range(ctx_tgt, job.state_data.data(), job.state_data.size(),
