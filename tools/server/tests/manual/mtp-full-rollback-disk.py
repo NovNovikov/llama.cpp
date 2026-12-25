@@ -154,7 +154,7 @@ def main():
 
         def run(self, prompt, count, stop=None):
             body = {'prompt': prompt, 'n_predict': count, 'temperature': 0, 'top_k': 1,
-                    'ignore_eos': True, 'cache_prompt': True, 'seed': 7, 'return_tokens': True}
+                    'ignore_eos': True, 'cache_prompt': True, 'seed': 7, 'return_tokens': True, 'n_probs': 3}
             if stop:
                 body['stop'] = stop
             result = self.req('/completion', body)
@@ -176,18 +176,38 @@ def main():
             else:
                 assert ('with the speculative checkpoint' in log and 'restore checkpoint)' not in log
                         and first['timings']['draft_n_accepted'] > 0), log[-1000:]
+            # The pre-verify checkpoint now carries a position-tagged MTP row.
+            # A real rollback may publish again, but merely seeing a file is not
+            # enough: mount that exact native pair in a new server and compare
+            # its target output against independent cold inference.
+            tip = max(srv.lengths())
+            expected_tip = len(ids) + (len(first['tokens']) - 1 if case == 'partial' else 0)
+            assert tip == expected_tip, (case, tip, expected_tip)
             before = srv.snapshots()
-            assert all(n < len(ids) for n in srv.lengths()), ('tainted generation wrote disk', case, srv.lengths())
-            continuation = ids + (first['tokens'] if case == 'partial' else []) + [31, 29, 30, 28, 40, 41, 42, 43] * 2
-            after = srv.run(continuation, 1)
-            assert after['timings']['cache_n'] > 18, ('live-prefix reuse not exercised', case, after['timings'])
-            assert srv.snapshots() == before, ('tainted continuation wrote or changed disk', case, srv.lengths())
-            fresh = [70 + i % 20 for i in range(145)]
+            saved = (ids + first['tokens'])[:tip]
+            probe = saved + [31, 29, 30, 28, 40, 41, 42, 43] * 2
+            live = srv.run(probe, 15)
+            assert live['timings']['cache_n'] >= tip, ('live-prefix reuse not exercised', case, live['timings'])
+            assert all(srv.snapshots().get(k) == v for k, v in before.items()), ('checkpoint overwritten', case)
+        with Server(case + '-restart', case, cache=case) as srv:
+            hit = srv.run(probe, 15)
+            assert hit['timings']['cache_n'] == tip, (case, tip, hit['timings'])
+            assert 'accepted paired speculative state' in srv.log.read_text(errors='replace')
+        with Server(case + '-oracle', case) as srv:
+            cold = srv.run(probe, 15)
+            assert cold['timings']['cache_n'] == 0
+        for result in (live, hit):
+            assert result['tokens'] == cold['tokens'], (case, result['tokens'], cold['tokens'])
+            for p, q in zip(result['completion_probabilities'], cold['completion_probabilities']):
+                assert abs(p['logprob'] - q['logprob']) < 1e-4, (case, p, q)
+        # A separate conversation must still clear the sequence and prove its
+        # own carry, rather than inheriting the prior generation checkpoint.
+        fresh = [70 + i % 20 for i in range(145)]
+        with Server(case + '-new', case, cache=case) as srv:
             cold = srv.run(fresh, 1)
             assert cold['timings']['cache_n'] == 0
-            assert set(srv.snapshots()) - set(before), ('cold prefill did not recover eligibility', case)
-            assert any(n >= 145 for n in srv.lengths()), ('no clean terminal checkpoint', case, srv.lengths())
-        with Server(case + '-restart', case, cache=case) as srv:
+            assert 145 in srv.lengths(), ('no clean terminal checkpoint', case, srv.lengths())
+        with Server(case + '-new-restart', case, cache=case) as srv:
             reused = srv.run(fresh + [74], 1)
             assert reused['timings']['cache_n'] == 145, (case, reused['timings'])
             assert 'accepted paired speculative state' in srv.log.read_text(errors='replace')

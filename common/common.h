@@ -1453,6 +1453,8 @@ struct common_prompt_checkpoint {
     // (optional) speculative-decoding implementation state stashed with the checkpoint
     // (e.g. eagle3's deferred-boundary g_embd row)
     std::vector<uint8_t> data_spec;
+    // RAM-only, position-tagged paired carry. Never read from legacy slot files.
+    std::vector<uint8_t> data_spec_disk;
 
     size_t size() const;
 

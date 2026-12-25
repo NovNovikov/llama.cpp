@@ -5036,6 +5036,13 @@ common_speculative_type common_speculative_disk_mode(const common_speculative * 
     return common_speculative_disk_supported(spec) ? spec->impls[0]->type : COMMON_SPECULATIVE_TYPE_NONE;
 }
 
+bool common_speculative_disk_kv_only(const common_speculative * spec) {
+    const auto mode = common_speculative_disk_mode(spec);
+    // Markov DSpark has no disk codec, hence disk_mode() excludes it.
+    return mode == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH || mode == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
+           mode == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK;
+}
+
 bool common_speculative_disk_shared_kv(const common_speculative * spec) {
     return common_speculative_disk_supported(spec) && spec->impls[0]->disk_shared_kv();
 }
@@ -5071,12 +5078,17 @@ bool common_speculative_disk_validate(const common_speculative * spec, llama_seq
     return impl.disk_state_validate(seq_id, pos_max, data.data() + sizeof(header), data.size() - sizeof(header));
 }
 
-bool common_speculative_disk_restore(common_speculative * spec, llama_seq_id seq_id, llama_pos pos_max,
-                                    const std::vector<uint8_t> & data) {
+bool common_speculative_disk_rewind(common_speculative * spec, llama_seq_id seq_id, llama_pos pos_max,
+                                   const std::vector<uint8_t> & data) {
     if (!common_speculative_disk_validate(spec, seq_id, pos_max, data)) { return false; }
     auto & impl = *spec->impls[0];
     impl.sync();
-    if (!impl.disk_state_set(seq_id, pos_max, data.data() + SPEC_DISK_HEADER, data.size() - SPEC_DISK_HEADER)) { return false; }
+    return impl.disk_state_set(seq_id, pos_max, data.data() + SPEC_DISK_HEADER, data.size() - SPEC_DISK_HEADER);
+}
+
+bool common_speculative_disk_restore(common_speculative * spec, llama_seq_id seq_id, llama_pos pos_max,
+                                    const std::vector<uint8_t> & data) {
+    if (!common_speculative_disk_rewind(spec, seq_id, pos_max, data)) { return false; }
     spec->impl_last[seq_id] = nullptr;
     spec->dparams[seq_id] = {};
     if ((size_t) seq_id < spec->ext.size()) { spec->ext[seq_id] = {}; }

@@ -67,6 +67,7 @@
         auto_spec_file_identity spec_id{};
         std::vector<uint8_t> draft_state, spec_aux;
         std::shared_ptr<std::atomic_bool> historical_published;
+        bool prospective = false;
         bool have_parent = false;
         uint64_t parent_id = 0;
         uint32_t parent_hi = 0;
@@ -95,7 +96,7 @@
         const uintmax_t bytes = slot_save_estimate_unit_bytes(job.state_data.size(), job.toks.size(), job.media, job.have_parent,
                 paired ? auto_spec_file_extra_bytes(job.draft_state.size(), job.spec_aux.size()) : 0);
         if (!store_lock.ok() || !slot_save_reserve(params_base.slot_save_path, params_base.slot_save_max_count,
-                params_base.slot_save_max_bytes, job.fname, bytes, job.parent_id, job.parent_hi)) {
+                params_base.slot_save_max_bytes, job.fname, bytes, job.parent_id, job.parent_hi, !job.prospective)) {
             SRV_WRN("auto-save: no safe disk reservation for %zu tokens; continuing without this checkpoint\n", job.toks.size());
             return false;
         }
@@ -159,7 +160,15 @@
             slot_save_enforce_limits(params_base.slot_save_path,
                                      params_base.slot_save_max_count,
                                      params_base.slot_save_max_bytes,
-                                     job.fname, oversized);
+                                     job.fname, oversized, 0, 0, 0, !job.prospective);
+            if (oversized && job.prospective) {
+                // Optional lookahead must not evict mandatory marks even if
+                // size drift/external writes consumed its reservation.
+                std::error_code ec;
+                std::filesystem::remove(job.fname, ec);
+                std::filesystem::remove(slot_meta_sidecar_path(job.fname), ec);
+                SRV_WRN("%s", "auto-save: optional assistant-start snapshot exceeded quota; discarded\n");
+            }
         }
         {
             std::lock_guard<std::mutex> lk(auto_idx.mtx);
@@ -640,6 +649,33 @@
             return out;
     }
 
+    // Metadata-only proof that a desired text checkpoint is already in the
+    // store. The actual restore still verifies the full native/paired payload.
+    // Touch the current plan's extant nodes so bounded LRU evicts obsolete
+    // conversation marks before replacing a checkpoint we still need.
+    bool auto_semantic_mark_present(const std::vector<auto_cache_entry> & candidates,
+                                    const server_tokens & req, int32_t count) {
+        const auto & cells = req.get_cell_tokens();
+        for (const auto & cand : candidates) {
+            if (cand.n_tokens != (uint32_t)count) { continue; }
+            uint64_t id = 0;
+            uint32_t file_count = 0;
+            model_fp fp;
+            llama_tokens toks;
+            std::vector<server_media_record> media;
+            if (!slot_save_parse_node_id(cand.state_path, id, file_count) || file_count != (uint32_t)count ||
+                    !slot_meta_read(cand.state_path, fp, toks, nullptr, nullptr, nullptr, &media) ||
+                    !(fp == cur_fp) || !media.empty() || toks.size() != (size_t)count ||
+                    toks.size() > cells.size() || !std::equal(toks.begin(), toks.end(), cells.begin()) ||
+                    !auto_parent_chain_usable(cand.state_path, id, file_count)) {
+                continue;
+            }
+            auto_touch_unit(cand.state_path);
+            return true;
+        }
+        return false;
+    }
+
     // Reconcile missing full-prefix paths after eviction; forget them so a peer can
     // recreate and re-index the deterministic filename. Caller holds auto_idx.mtx.
     void auto_index_drop_missing_locked() {
@@ -789,7 +825,7 @@
     // Verify persisted tokens, media identity and fingerprint before touching the slot.
     // Rejection preserves RAM; a failed load after clearing the resident KV does not.
     auto_restore_result auto_restore_into_slot(server_slot & slot, const auto_cache_entry & cand,
-                               const server_tokens & req, int n_keep_mem, bool unpaired) {
+                               const server_tokens & req, int n_keep_mem, bool unpaired, int repair_last = -1) {
         if ((slot.can_speculate() && !auto_spec_layout) || (auto_spec_layout && req.has_media())) { return auto_restore_result::rejected; }
         // Hold the writer lock across all opens for this paired transaction. A peer replacing
         // the deterministic name between byte verification and native load must not mix two states.
@@ -913,7 +949,9 @@
         // MARGIN gate (invariant 5): only pay a multi-GB load if disk strictly beats the
         // usable in-memory resume point by at least one block — never compare against
         // a FULL-model raw LCP that cannot be rewound to the divergence.
-        if (!auto_disk_wins(n_keep_disk, n_keep_mem, B, unpaired)) {
+        const bool semantic_pair = repair_last > 0 && unpaired && n_keep_mem > 0 &&
+            n_keep_disk <= repair_last && (int64_t)n_keep_disk >= (int64_t)n_keep_mem - 64;
+        if (!semantic_pair && !auto_disk_wins(n_keep_disk, n_keep_mem, B, unpaired)) {
             SLT_INF(slot, "auto-restore: disk candidate rejected (usable RAM prefix %d is within one block of disk %d)\n",
                     n_keep_mem, n_keep_disk);
             return auto_restore_result::rejected;
@@ -1081,16 +1119,16 @@
     // indexed), enforces the bounded LRU, then reconciles the index. Invariant 1: first statement
     // is the gate. `prefix_tokens` is normally SIZE_MAX (the whole live prompt); a RAM checkpoint
     // passes its own prefix length while the context still holds that exact checkpoint state.
-    bool auto_save_slot_if_useful(server_slot & slot, size_t prefix_tokens = SIZE_MAX, bool queue_background = false, bool historical = false) {
+    bool auto_save_slot_if_useful(server_slot & slot, size_t prefix_tokens = SIZE_MAX, bool queue_background = false, bool historical = false, bool prospective = false) {
         try {
-            return auto_save_slot_impl(slot, prefix_tokens, queue_background, historical);
+            return auto_save_slot_impl(slot, prefix_tokens, queue_background, historical, prospective);
         } catch (const std::exception & exc) {
             SLT_WRN(slot, "auto-save skipped: %s\n", exc.what());
             return false;
         }
     }
 
-    bool auto_save_slot_impl(server_slot & slot, size_t prefix_tokens, bool queue_background, bool historical) {
+    bool auto_save_slot_impl(server_slot & slot, size_t prefix_tokens, bool queue_background, bool historical, bool prospective) {
         if (!auto_cache_enabled() || !slot.prompt.disk_prefix_valid || (auto_spec_layout && slot.prompt.tokens.has_media())) { return false; }
         // A persisted state describes precisely the same live KV prefix as its token list.
         // Never relabel a partially cancelled prefill or a final, not-yet-decoded sample.
@@ -1266,6 +1304,7 @@
             auto_snapshot_job job;
             job.slot_id = slot.id;
             job.fname = fname;
+            job.prospective = prospective;
             if (historical) { job.historical_published = slot.auto_disk_checkpoint_published; }
             job.fp = cur_fp;
             job.toks = std::move(toks);
@@ -1274,17 +1313,37 @@
             job.have_parent = have_parent;
             job.parent_id = parent_id;
             job.parent_hi = parent_hi;
+            size_t draft_size = 0;
             if (auto_spec_layout) {
                 auto_spec_sync();
                 const auto pos = slot.prompt.tokens.pos_next() - 1;
                 job.spec_id = auto_spec_id(job.toks.size(), prefix_hash);
                 if (!common_speculative_disk_capture(spec.get(), slot.id, pos, job.spec_aux) ||
-                        job.spec_aux.size() > auto_aux_limit ||
-                        (!common_speculative_disk_shared_kv(spec.get()) &&
-                            !auto_read_seq_bytes(ctx_dft, slot.id, auto_draft_limit(), job.draft_state))) {
+                        job.spec_aux.size() > auto_aux_limit) {
                     SLT_WRN(slot, "auto-save: no complete speculative state at pos=%d; skipped\n", (int)pos);
                     return false;
                 }
+                if (!common_speculative_disk_shared_kv(spec.get())) {
+                    draft_size = llama_state_seq_get_size_ext(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
+                    if (!draft_size || draft_size > auto_draft_limit()) { return false; }
+                }
+            }
+            // Avoid copying multi-GB KV merely to discover an optional future
+            // F mark cannot fit. Writer rechecks the exact actual bytes under
+            // the same store lock; the preflight cannot evict anything.
+            if (prospective) {
+                const auto bytes = slot_save_estimate_unit_bytes(state_size, job.toks.size(), job.media, job.have_parent,
+                    auto_spec_layout ? auto_spec_file_extra_bytes(draft_size, job.spec_aux.size()) : 0);
+                slot_save_store_lock lock(params_base.slot_save_path);
+                if (!lock.ok() || !slot_save_reserve(params_base.slot_save_path, params_base.slot_save_max_count,
+                        params_base.slot_save_max_bytes, fname, bytes, job.parent_id, job.parent_hi, /*allow_eviction=*/false)) {
+                    SLT_INF(slot, "auto-save: optional assistant-start checkpoint %zu skipped (no free quota)\n", job.toks.size());
+                    return false;
+                }
+            }
+            if (draft_size && !auto_read_seq_bytes(ctx_dft, slot.id, auto_draft_limit(), job.draft_state)) {
+                SLT_WRN(slot, "auto-save: failed to capture draft state at %zu tokens\n", job.toks.size());
+                return false;
             }
             job.state_data.resize(state_size);
             const size_t ncopy = have_parent

@@ -26,6 +26,9 @@ qwen35-mtp.gguf: 2973a637e87932113a5fe55307b3b624cef981dce393e9e4b38aaf6cb706229
 Gemma4 target: f20b0141bced11c8a3e68510b1e5ab9af3ee30fb0d32d188faf2d41c8612ddeb
 Gemma4 assistant: 4a23d62bae05a3aa7da20fa4190d38dd61fccff4f999f20f50adae584c70d51d
 """
+# This suite isolates the mandatory S/F/L contract using a count cap below the
+# optional future-assistant rolling snapshot threshold. The growing suites
+# separately cover default unlimited retention and bounded prospective saves.
 import argparse, copy, json, pathlib, re, shutil, socket, subprocess, time, urllib.request
 
 def main():
@@ -47,7 +50,7 @@ def main():
             if spec:
                 self.cmd+=['--spec-type','draft-mtp','--spec-draft-n-max','3']
                 if a.draft:self.cmd+=['-md',str(a.draft.resolve())]
-            if auto:self.cmd+=['--slot-save-path',str(self.directory),'--slot-save-auto','--slot-save-block','1','--slot-save-min-tokens','1','--slot-save-context-min-tokens','1','--slot-restore-min-tokens','1','--slot-save-idle-seconds','0']
+            if auto:self.cmd+=['--slot-save-path',str(self.directory),'--slot-save-auto','--slot-save-block','1','--slot-save-min-tokens','1','--slot-save-context-min-tokens','1','--slot-restore-min-tokens','1','--slot-save-idle-seconds','0','--slot-save-max-count','7']
         def req(self,path,body=None):
             q=urllib.request.Request('http://127.0.0.1:'+str(self.port)+path,None if body is None else json.dumps(body).encode(),headers={'Content-Type':'application/json'});return json.load(urllib.request.urlopen(q,timeout=30))
         def __enter__(self):

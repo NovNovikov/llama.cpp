@@ -8,7 +8,7 @@ Run from repo root: PYTHONPATH=gguf-py python tools/server/tests/manual/dflash-f
 import argparse
 from pathlib import Path
 import numpy as np
-from gguf import GGUFWriter
+from gguf import GGUFReader, GGUFWriter
 
 def make(path, mode):
     rng=np.random.default_rng(42)
@@ -52,7 +52,29 @@ def make(path, mode):
                 add(p+name+'_conv_proj.weight',weights((2*kernel*(H//group),H),.001))
     w.write_header_to_file();w.write_kv_data_to_file();w.write_tensors_to_file();w.close()
 
+def make_granite_swa(out):
+    """Same synthetic weights, one real SWA32 layer and one global layer."""
+    r=GGUFReader(out/'qwen3.gguf')
+    w=GGUFWriter(out/'granite.gguf','granite_swa')
+    for key,field in r.fields.items():
+        if key.startswith(('tokenizer.','qwen3.')):
+            w.add_key_value(key.replace('qwen3.','granite_swa.'),
+                16384 if key=='qwen3.context_length' else field.contents(),
+                field.types[0],field.types[1] if len(field.types)>1 else None)
+    w.add_uint32('granite_swa.attention.sliding_window',32)
+    w.add_array('granite_swa.attention.sliding_window_pattern',[1,0])
+    w.add_float32('granite_swa.logit_scale',1.)
+    w.add_array('granite_swa.attention.rope_pattern',[1,1])
+    for tensor in r.tensors:
+        if 'attn_q_norm' in tensor.name or 'attn_k_norm' in tensor.name:
+            continue
+        w.add_tensor(tensor.name,np.array(tensor.data,copy=True))
+        if '.attn_norm' in tensor.name:
+            w.add_tensor(tensor.name.replace('attn_norm','attn_sinks'),np.zeros(2,dtype=np.float32))
+    w.write_header_to_file();w.write_kv_data_to_file();w.write_tensors_to_file();w.close()
+
 def main():
     ap=argparse.ArgumentParser();ap.add_argument('--out',required=True,type=Path);args=ap.parse_args();args.out.mkdir(parents=True,exist_ok=False)
     for mode in ('qwen3','dflash','dflash2'):make(args.out/f'{mode}.gguf',mode)
+    make_granite_swa(args.out)
 if __name__=='__main__':main()

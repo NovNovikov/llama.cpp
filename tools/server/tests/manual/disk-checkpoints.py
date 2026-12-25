@@ -11,6 +11,9 @@ From the repository root, build the existing synthetic fixture generator:
 `--out` must not exist. The fixture utility is part of this source tree; no network or
 real model weights are used.
 """
+# This suite isolates the mandatory S/F/L contract using a count cap below the
+# optional future-assistant rolling snapshot threshold. The growing suites
+# separately cover default unlimited retention and bounded prospective saves.
 import argparse
 import copy
 import json
@@ -46,7 +49,7 @@ def main():
                 sock.bind(('127.0.0.1', 0)); self.port = sock.getsockname()[1]
             self.cmd = [str(a.server),'-m',str(a.fixtures/model),'-ngl','0','-t','2','-c','256','-b','16','-ub','16','-np','1', '--cache-ram','0','--no-cache-idle-slots','--slot-save-path',str(self.directory),'--ctx-checkpoints','32','--checkpoint-min-step','0','--jinja','--chat-template-file',str(a.out/fmt),'--port',str(self.port)]
             if auto:
-                self.cmd += ['--slot-save-auto','--slot-save-block','1','--slot-save-min-tokens','1','--slot-save-context-min-tokens','1','--slot-restore-min-tokens','1','--slot-save-idle-seconds','0']
+                self.cmd += ['--slot-save-auto','--slot-save-block','1','--slot-save-min-tokens','1','--slot-save-context-min-tokens','1','--slot-restore-min-tokens','1','--slot-save-idle-seconds','0','--slot-save-max-count','7']
             self.cmd += list(extra)
         def request(self, path, body=None):
             req = urllib.request.Request(f'http://127.0.0.1:{self.port}{path}', None if body is None else json.dumps(body).encode(), headers={'Content-Type':'application/json'})

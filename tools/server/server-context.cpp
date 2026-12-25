@@ -202,6 +202,17 @@ static bool server_spec_stop_trim() {
 }
 
 // state diagram: https://github.com/ggml-org/llama.cpp/pull/9283
+enum class semantic_disk_kind { prospective, shared, historical };
+
+static const char * semantic_disk_kind_name(semantic_disk_kind kind) {
+    switch (kind) {
+        case semantic_disk_kind::prospective: return "future-assistant";
+        case semantic_disk_kind::shared: return "shared-context";
+        case semantic_disk_kind::historical: return "historical-assistant";
+    }
+    return "semantic";
+}
+
 enum slot_state {
     SLOT_STATE_IDLE,
     SLOT_STATE_WAIT_OTHER, // after assigning a task, but waiting for parent slot to process prompt
@@ -509,7 +520,7 @@ struct server_slot {
     slot_state state = SLOT_STATE_IDLE;
 
     server_prompt prompt;
-    std::vector<std::pair<int32_t, bool>> semantic_disk_targets; // token count, historical reply checkpoint
+    std::vector<std::pair<int32_t, semantic_disk_kind>> semantic_disk_targets;
 
     bool prompt_save(server_prompt_cache & prompt_cache) const {
         if (prompt.tokens.size() == 0) {
@@ -3721,6 +3732,56 @@ private:
         return -1;
     }
 
+    // The disk plan is a property of the incoming transcript, not of how far
+    // this slot happens to be warm. Capture it whenever its prefix is decoded.
+    std::vector<std::pair<int32_t, semantic_disk_kind>> semantic_disk_plan(const server_slot & slot,
+            const server_tokens & input_tokens) const {
+        std::vector<std::pair<int32_t, semantic_disk_kind>> targets;
+        if (!auto_cache_enabled() || (auto_spec_layout && input_tokens.has_media()) ||
+                slot.task->type != SERVER_TASK_TYPE_COMPLETION || !slot.task->params.cache_prompt ||
+                slot.task->is_stateless() || slot.preempt_reprefill || !slot.task->need_sampling() ||
+                !slot.can_split() || !llama_get_causal_attn(ctx_tgt) || !llama_get_memory(ctx_tgt) ||
+                slot.alora_invocation_start > 0 || !are_lora_equal(slot.lora, params_base.lora_adapters)) {
+            return targets;
+        }
+        const auto & spans = slot.task->params.message_spans;
+        const int32_t boundary = spans.first_user_message_pos();
+        const int32_t block = params_base.slot_save_block;
+        const int32_t floor = std::max(block, params_base.slot_save_min_tokens);
+        const auto add_target = [&](int32_t pos, int32_t minimum, semantic_disk_kind kind) {
+            if (pos >= minimum && pos > 0 && pos < (int32_t) input_tokens.size() &&
+                    (slot.task->n_tokens_shared <= 0 || pos <= slot.task->n_tokens_shared) &&
+                    input_tokens.boundary_is_chunk_safe(pos)) {
+                auto it = std::find_if(targets.begin(), targets.end(), [pos](const auto & target) {
+                    return target.first == pos;
+                });
+                if (it == targets.end()) {
+                    targets.emplace_back(pos, kind);
+                } else {
+                    it->second = std::max(it->second, kind);
+                }
+            }
+        };
+        if (!input_tokens.has_media() && boundary > 0 && block > 0) {
+            add_target(boundary - boundary % block, std::max(floor, params_base.slot_save_context_min_tokens), semantic_disk_kind::shared);
+        }
+        add_target(spans.nth_last_historical_assistant_message_pos(5), floor, semantic_disk_kind::historical);
+        add_target(semantic_last_historical_assistant_end(input_tokens, spans), floor, semantic_disk_kind::historical);
+
+        // A later fifth-assistant boundary is the *start* of today's reply,
+        // not the end of yesterday's. Save that exact natural prefill prefix
+        // only if the store has room for S/F/L and the five rolling starts.
+        // Never evict mandatory marks or rewind RAM for this optional anchor.
+        if (!input_tokens.has_media() && (params_base.slot_save_max_count == 0 || params_base.slot_save_max_count >= 8) &&
+                spans.last_user_message_pos() >= 0 && !spans.spans.empty() &&
+                spans.spans.back().role == COMMON_CHAT_ROLE_ASSISTANT &&
+                (int32_t) spans.spans.back().pos > spans.last_user_message_pos()) {
+            add_target(spans.spans.back().pos, floor, semantic_disk_kind::prospective);
+        }
+        std::sort(targets.begin(), targets.end());
+        return targets;
+    }
+
     // n_tokens_cur: the number of tokens added to the batch for the current slot
     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
         const int id_task = slot.task->id;
@@ -3790,6 +3851,9 @@ private:
         cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         // stash the draft's speculative state with the checkpoint
         common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
+        if (auto_spec_layout && slot.prompt.disk_prefix_valid && !common_speculative_disk_kv_only(spec.get())) {
+            common_speculative_disk_capture(spec.get(), slot.id, pos_max, cur.data_spec_disk);
+        }
 
         slot.prompt.checkpoints.push_back(std::move(ckpt));
 
@@ -6332,6 +6396,18 @@ private:
                             slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                         }
 
+                        // A rollback-capable verify batch also needs the pre-draft
+                        // host carry. This is just the small tagged MTP row, not a
+                        // second KV copy. Don't claim a pair if capture refuses.
+                        slot.spec_ckpt.data_spec_disk.clear();
+                        const bool may_rollback = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                            (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && (uint32_t) n_draft_max > llama_n_rs_seq(ctx_tgt));
+                        if (may_rollback && auto_spec_layout && slot.prompt.disk_prefix_valid &&
+                                !common_speculative_disk_kv_only(spec.get())) {
+                            common_speculative_disk_capture(spec.get(), slot.id, slot.spec_ckpt.pos_max,
+                                    slot.spec_ckpt.data_spec_disk);
+                        }
+
                         // avoid an O(n_ctx) copy per step when no drafter reads the prompt
                         // LLAMA_SERVER_SPEC_PROMPT_COPY=1: always copy (previous behavior)
                         static const bool spec_prompt_force_copy = [] {
@@ -6488,7 +6564,9 @@ private:
                             slot.semantic_disk_targets.erase(slot.semantic_disk_targets.begin());
                             if (target.first == at &&
                                     llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id) == slot.prompt.tokens.pos_next() - 1) {
-                                auto_save_slot_if_useful(slot, at, /*queue_background=*/true, target.second);
+                                auto_save_slot_if_useful(slot, at, /*queue_background=*/true,
+                                        target.second == semantic_disk_kind::historical,
+                                        target.second == semantic_disk_kind::prospective);
                             }
                         }
                     }
@@ -6529,6 +6607,8 @@ private:
                         // keep track how many tokens we can reuse from the previous state
                         int n_past = 0;
                         int fresh_disk_prefix = -1;
+                        int paired_ram_prefix = -1;
+                        const auto disk_plan = semantic_disk_plan(slot, input_tokens);
 
                         // empty prompt passed -> release the slot and send empty response
                         if (input_tokens.empty()) {
@@ -6614,16 +6694,86 @@ private:
                                     // next shorter exact prefix without opening unrelated cache files.
                                     int n_keep_ram = n_past > 0 ? slot.prompt.get_reuse(n_past, n_past < slot.task->n_tokens(),
                                             n_swa_reuse, llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id)).n_past : 0;
-                                    const auto disk_candidates = auto_index_lookup(input_tokens.get_cell_tokens(), req_media);
+                                    // Inspect exact already-published marks, not only the first few longest
+                                    // restore candidates. A stale/foreign sidecar is not evidence of a mark.
+                                    const bool plan_text = !input_tokens.has_media() && !disk_plan.empty();
+                                    const auto disk_candidates = auto_index_lookup(input_tokens.get_cell_tokens(), req_media,
+                                            plan_text ? SIZE_MAX : AUTO_MAX_RESTORE_ATTEMPTS);
                                     SLT_INF(slot, "auto-restore: RAM raw prefix=%d, usable prefix=%d, disk candidates=%zu\n",
                                             n_past, n_keep_ram, disk_candidates.size());
 
+                                    // Keep the published anchors of the incoming transcript hot
+                                    // under an LRU quota. If F moved behind the live prefix, keep an
+                                    // older usable anchor rather than replaying many historical turns.
+                                    const auto & spans = slot.task->params.message_spans;
+                                    const int32_t fifth = spans.nth_last_historical_assistant_message_pos(5);
+                                    const int32_t last = semantic_last_historical_assistant_end(input_tokens, spans);
+                                    bool missing_last = false;
+                                    if (plan_text) {
+                                        if ((params_base.slot_save_max_count >= 8 || params_base.slot_save_max_bytes > 0)) {
+                                            for (int n = 1; n <= 4; ++n) {
+                                                const int32_t future = spans.nth_last_historical_assistant_message_pos(n);
+                                                if (future > 0) { auto_semantic_mark_present(disk_candidates, input_tokens, future); }
+                                            }
+                                        }
+                                        for (const auto & target : disk_plan) {
+                                            if (target.second == semantic_disk_kind::prospective) { continue; }
+                                            const bool present = auto_semantic_mark_present(disk_candidates, input_tokens, target.first);
+                                            if (!present && target.first == last) { missing_last = true; }
+                                            if (!present && target.first == fifth) {
+                                                for (const auto & cand : disk_candidates) {
+                                                    if (cand.n_tokens < (uint32_t) fifth &&
+                                                            auto_semantic_mark_present(disk_candidates, input_tokens, cand.n_tokens)) {
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // An immediately preceding answer can have its end delimiter
+                                    // already inside warm KV. Backfill L only on its first appearance,
+                                    // when there's evidence the store works and the ordinary rollback
+                                    // stays within one small batch. Never repeatedly rewind identical
+                                    // prompts to materialize an unavailable/evicted disk checkpoint.
+                                    int32_t restore_cap = INT32_MAX;
+                                    const int32_t prev_last = slot.task_prev ?
+                                        semantic_last_historical_assistant_end(slot.task_prev->tokens, slot.task_prev->params.message_spans) : -1;
+                                    const bool new_last = missing_last && last > prev_last &&
+                                        (params_base.slot_save_max_count <= 0 ||
+                                         (size_t) params_base.slot_save_max_count >= disk_plan.size());
+                                    if (new_last && last <= n_keep_ram && !disk_candidates.empty() &&
+                                            (!auto_spec_layout || (slot.prompt.disk_prefix_valid && common_speculative_disk_kv_only(spec.get())))) {
+                                        const auto rewind = slot.prompt.get_reuse(last - 1, true, n_swa_reuse,
+                                                llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id));
+                                        if (rewind.n_past > 0 && n_keep_ram - rewind.n_past <= 64 &&
+                                                !(last == n_past && n_past == slot.prompt.n_tokens())) {
+                                            SLT_INF(slot, "auto-save: bounded rewind to materialize last-assistant boundary %d\n", last);
+                                            n_past = last - 1;
+                                            n_keep_ram = rewind.n_past;
+                                            restore_cap = last - 1;
+                                        }
+                                    }
+
+                                    // For host-carry models, prefer a nearby *verified* disk pair
+                                    // before the new L rather than keeping an unpaired RAM trim.
+                                    // No suitable pair = ordinary RAM reuse. The wider (64-token)
+                                    // allowance is only for a newly encountered L, not repeated restore.
+                                    const int32_t repair_last = new_last && auto_spec_layout &&
+                                        !common_speculative_disk_kv_only(spec.get()) ? last : -1;
+                                    size_t attempted = 0;
                                     for (const auto & cand : disk_candidates) {
+                                        if ((int32_t) cand.n_tokens > restore_cap) { continue; }
+                                        if (attempted++ >= AUTO_MAX_RESTORE_ATTEMPTS) {
+                                            break;
+                                        }
                                         // Prefer a verified pair at equal usable depth when live KV would be
                                         // rewound without its host-side carry. Bound the replay cost for that unpaired RAM prefix.
                                         const bool unpaired = auto_spec_layout && (!slot.prompt.disk_prefix_valid ||
-                                                (size_t)n_past < slot.prompt.tokens.size());
-                                        const auto result = auto_restore_into_slot(slot, cand, input_tokens, n_keep_ram, unpaired);
+                                                (!common_speculative_disk_kv_only(spec.get()) &&
+                                                 !common_speculative_disk_shared_kv(spec.get()) &&
+                                                 (size_t)n_past < slot.prompt.tokens.size()));
+                                        const auto result = auto_restore_into_slot(slot, cand, input_tokens, n_keep_ram, unpaired, repair_last);
                                         if (result == auto_restore_result::loaded) {
                                             n_past = slot.prompt.tokens.get_common_prefix(input_tokens);
                                             fresh_disk_prefix = n_past;
@@ -6795,8 +6945,27 @@ private:
                                         SLT_WRN(slot, "%s", "failed to load context checkpoint restored from a slot file\n");
                                         reuse = {};
                                     } else {
-                                        // restore the draft's speculative state
-                                        common_speculative_set_state(spec.get(), slot.id, cur.data_spec);
+                                        // The existing SWA reuse check selected this checkpoint.
+                                        // A proven tagged carry permits continuation from its exact
+                                        // decoded boundary (not from a legacy untagged/shortened row).
+                                        bool matched = false;
+                                        if (auto_spec_layout && !cur.data_spec_disk.empty() &&
+                                                cur.n_tokens > 0 && cur.n_tokens <= n_prefix &&
+                                                cur.n_tokens < slot.task->n_tokens() &&
+                                                slot.prompt.tokens.pos_next(cur.n_tokens) == cur.pos_max + 1) {
+                                            slot.mem.seq_rm(slot.id, cur.pos_max + 1, -1);
+                                            matched = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id) == cur.pos_max &&
+                                                common_speculative_disk_rewind(spec.get(), slot.id, cur.pos_max, cur.data_spec_disk);
+                                            if (matched) {
+                                                reuse.pos_next = cur.pos_max + 1;
+                                                reuse.n_past = cur.n_tokens;
+                                                paired_ram_prefix = reuse.n_past;
+                                                slot.prompt.disk_prefix_valid = true;
+                                            }
+                                        }
+                                        if (!matched) {
+                                            common_speculative_set_state(spec.get(), slot.id, cur.data_spec);
+                                        }
                                         slot.ckpt_restored = true;
 
                                         SLT_TRC(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, reuse.n_past, (float) cur.size() / 1024 / 1024);
@@ -6838,50 +7007,39 @@ private:
 
                         metrics.add_prompt_cached(n_past);
 
-                        if (auto_spec_layout && n_past > 0 && (size_t)n_past < slot.prompt.tokens.size()) {
-                            // Trimming target/draft KV does not rewind host-side MTP/DSpark carry.
-                            // Existing RAM reuse is unchanged; do not promote it to a paired disk state.
+                        if (auto_spec_layout && !common_speculative_disk_kv_only(spec.get()) &&
+                                !common_speculative_disk_shared_kv(spec.get()) && n_past > 0 &&
+                                (size_t)n_past < slot.prompt.tokens.size() && paired_ram_prefix != n_past) {
+                            // Separate-draft MTP uses the previous carry when building new draft KV.
+                            // Without a matched row, never promote that path to a disk pair.
                             slot.prompt.disk_prefix_valid = false;
                         }
+                        // A shared-KV MTP process does not consume carry to build separate draft
+                        // KV. The next output-marked target row re-establishes the exact carry.
+                        // A save still checks its tagged position/finite data and live target max;
+                        // an untagged legacy row or stale pending position cannot be published.
                         slot.prompt.tokens.keep_first(n_past);
                         if (n_past == 0) {
                             if (auto_spec_layout) { common_speculative_disk_clear(spec.get(), slot.id); }
                             slot.prompt.disk_prefix_valid = true;
                         }
 
-                        // Explicit prefix captures also work for full-attention models that need no RAM rollback checkpoint.
-                        // Keep the donor's block-aligned shared-system base and historical-assistant counting.
+                        // Capture a boundary at the exact decoded prefix, including the case
+                        // where a clean RAM continuation is already at it. Otherwise split
+                        // prefill there, and let the next update publish the completed batch.
                         slot.semantic_disk_targets.clear();
-                        if (auto_cache_enabled() && slot.prompt.disk_prefix_valid && (!auto_spec_layout || !input_tokens.has_media()) && slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
-                                slot.task->params.cache_prompt && !slot.task->is_stateless() &&
-                                !slot.preempt_reprefill && slot.task->need_sampling() && slot.can_split() &&
-                                llama_get_causal_attn(ctx_tgt) && llama_get_memory(ctx_tgt) &&
-                                slot.alora_invocation_start <= 0 && are_lora_equal(slot.lora, params_base.lora_adapters)) {
-                            const auto & spans = slot.task->params.message_spans;
-                            const int32_t boundary = spans.first_user_message_pos();
-                            const int32_t block = params_base.slot_save_block;
-                            const int32_t floor = std::max(block, params_base.slot_save_min_tokens);
-                            const auto add_target = [&](int32_t pos, int32_t minimum, bool historical) {
-                                if (pos > n_past && pos >= minimum && pos < n_input_tokens && input_tokens.boundary_is_chunk_safe(pos)) {
-                                    auto it = std::find_if(slot.semantic_disk_targets.begin(), slot.semantic_disk_targets.end(),
-                                        [pos](const auto & target) { return target.first == pos; });
-                                    if (it == slot.semantic_disk_targets.end()) {
-                                        slot.semantic_disk_targets.emplace_back(pos, historical);
-                                    } else {
-                                        it->second |= historical;
-                                    }
+                        if (slot.prompt.disk_prefix_valid) {
+                            for (const auto & target : disk_plan) {
+                                if (target.first == n_past &&
+                                        llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id) == slot.prompt.tokens.pos_next() - 1) {
+                                    auto_save_slot_if_useful(slot, target.first, /*queue_background=*/true,
+                                            target.second == semantic_disk_kind::historical,
+                                            target.second == semantic_disk_kind::prospective);
+                                } else if (target.first > n_past) {
+                                    slot.semantic_disk_targets.push_back(target);
+                                    SLT_INF(slot, "auto-save: %s checkpoint boundary armed at %d\n",
+                                            semantic_disk_kind_name(target.second), target.first);
                                 }
-                            };
-                            if (!input_tokens.has_media() && boundary > 0 && block > 0) {
-                                add_target(boundary - boundary % block,
-                                        std::max(floor, params_base.slot_save_context_min_tokens), false);
-                            }
-                            add_target(spans.nth_last_historical_assistant_message_pos(5), floor, true);
-                            add_target(semantic_last_historical_assistant_end(input_tokens, spans), floor, true);
-                            std::sort(slot.semantic_disk_targets.begin(), slot.semantic_disk_targets.end());
-                            for (const auto & target : slot.semantic_disk_targets) {
-                                SLT_INF(slot, "auto-save: %s checkpoint boundary armed at %d\n",
-                                        target.second ? "historical-assistant" : "shared-context", target.first);
                             }
                         }
 
@@ -7990,7 +8148,10 @@ private:
 
                         slot.mem.seq_rm(slot.id, ckpt.pos_max + 1, -1);
 
-                        if (auto_spec_layout) { slot.prompt.disk_prefix_valid = false; } // checkpoint restored KV, not host carry
+                        if (auto_spec_layout && !common_speculative_disk_kv_only(spec.get())) {
+                            slot.prompt.disk_prefix_valid = slot.prompt.disk_prefix_valid &&
+                                common_speculative_disk_rewind(spec.get(), slot.id, ckpt.pos_max, ckpt.data_spec_disk);
+                        }
                         slot.prompt.tokens.keep_first(ckpt.n_tokens);
                         common_sampler_copy(smpl_save.get(), slot.smpl.get());
 
@@ -8127,7 +8288,6 @@ private:
                 }
 
                 slot.mem.seq_rm(slot.id, ckpt.pos_max + 1, -1);
-                if (auto_spec_layout) { slot.prompt.disk_prefix_valid = false; } // stop rolled KV back before accepted carry
                 slot.prompt.tokens.keep_first(ckpt.n_tokens);
                 restored = true;
             } else {
@@ -8144,6 +8304,12 @@ private:
 
         if (!restored) {
             slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
+        } else if (auto_spec_layout && !common_speculative_disk_kv_only(spec.get())) {
+            // Accept consumes verify rows; only afterwards replace them with
+            // the tagged pre-verify carry matching the native restored KV.
+            slot.prompt.disk_prefix_valid = slot.prompt.disk_prefix_valid &&
+                common_speculative_disk_rewind(spec.get(), slot.id, slot.spec_ckpt.pos_max,
+                        slot.spec_ckpt.data_spec_disk);
         }
     }
 

@@ -132,6 +132,9 @@ void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id
 // speculative proposal, sampler RNG or in-flight verification is resumed.
 bool common_speculative_disk_supported(const common_speculative * spec);
 common_speculative_type common_speculative_disk_mode(const common_speculative * spec);
+// The paired disk state has no token-dependent host carry to rewind. Native
+// target and draft KV still have to pass the normal rollback and capture checks.
+bool common_speculative_disk_kv_only(const common_speculative * spec);
 bool common_speculative_disk_shared_kv(const common_speculative * spec);
 bool common_speculative_disk_validate(const common_speculative * spec, llama_seq_id seq_id, llama_pos pos_max,
                                      const std::vector<uint8_t> & data);
@@ -139,6 +142,10 @@ bool common_speculative_disk_capture(common_speculative * spec, llama_seq_id seq
                                     std::vector<uint8_t> & data);
 bool common_speculative_disk_restore(common_speculative * spec, llama_seq_id seq_id, llama_pos pos_max,
                                     const std::vector<uint8_t> & data);
+// Restore only the validated implementation carry after a native RAM rollback.
+// Keep the current drafting implementation and acceptance bookkeeping intact.
+bool common_speculative_disk_rewind(common_speculative * spec, llama_seq_id seq_id, llama_pos pos_max,
+                                   const std::vector<uint8_t> & data);
 void common_speculative_disk_clear(common_speculative * spec, llama_seq_id seq_id);
 
 // print statistics about the speculative decoding

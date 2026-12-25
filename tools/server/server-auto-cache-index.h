@@ -142,7 +142,7 @@ static uintmax_t slot_save_estimate_unit_bytes(size_t state_size, size_t n_token
 static void slot_save_enforce_limits(const std::string & dir,
         int32_t max_count, int64_t max_bytes, const std::string & just_written,
         bool & oversized, uintmax_t pending_bytes = 0,
-        uint64_t pending_parent_id = 0, uint32_t pending_parent_hi = 0) {
+        uint64_t pending_parent_id = 0, uint32_t pending_parent_hi = 0, bool allow_eviction = true) {
     oversized = false;
     const bool preflight = pending_bytes != 0;
     if (!preflight && max_count <= 0 && max_bytes <= 0) { return; }
@@ -307,6 +307,7 @@ static void slot_save_enforce_limits(const std::string & dir,
                (max_bytes > 0 && total > (uintmax_t) max_bytes) ||
                (preflight && available < need_physical);
     };
+    if (!allow_eviction && over()) { refuse(); return; }
     std::vector<size_t> plan;
     while (over()) {
         size_t best = absent;
@@ -349,10 +350,10 @@ static void slot_save_enforce_limits(const std::string & dir,
 }
 
 static bool slot_save_reserve(const std::string & dir, int32_t max_count, int64_t max_bytes,
-        const std::string & fname, uintmax_t pending_bytes, uint64_t parent_id, uint32_t parent_hi) {
+        const std::string & fname, uintmax_t pending_bytes, uint64_t parent_id, uint32_t parent_hi, bool allow_eviction = true) {
     if (!pending_bytes) { return false; }
     bool denied = false;
-    slot_save_enforce_limits(dir, max_count, max_bytes, fname, denied, pending_bytes, parent_id, parent_hi);
+    slot_save_enforce_limits(dir, max_count, max_bytes, fname, denied, pending_bytes, parent_id, parent_hi, allow_eviction);
     return !denied;
 }
 

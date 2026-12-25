@@ -3496,7 +3496,7 @@ void common_state_free(void * ptr, size_t size) {
 }
 
 size_t common_prompt_checkpoint::size() const {
-    return data_tgt.size() + data_dft.size() + data_spec.size();
+    return data_tgt.size() + data_dft.size() + data_spec.size() + data_spec_disk.size();
 }
 
 bool common_prompt_checkpoint::empty() const {
@@ -3512,6 +3512,7 @@ void common_prompt_checkpoint::clear() {
     data_tgt.clear();
     data_dft.clear();
     data_spec.clear();
+    data_spec_disk.clear();
 }
 
 void common_prompt_checkpoint::update_pos(
@@ -3598,4 +3599,5 @@ void common_prompt_checkpoint::clear_tgt() {
 void common_prompt_checkpoint::clear_dft() {
     data_dft.clear();
     data_spec.clear();
+    data_spec_disk.clear();
 }

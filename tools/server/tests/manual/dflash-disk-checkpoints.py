@@ -4,6 +4,9 @@ Generate fixtures: PYTHONPATH=gguf-py python tools/server/tests/manual/dflash-fi
 Run: python tools/server/tests/manual/dflash-disk-checkpoints.py --server build/bin/llama-server --fixtures build/dflash-fixtures --out build/dflash-disk-results
 The baseline-only option proves active speculative inference without disk reuse.
 """
+# This suite isolates the mandatory S/F/L contract using a count cap below the
+# optional future-assistant rolling snapshot threshold. The growing suites
+# separately cover default unlimited retention and bounded prospective saves.
 import argparse
 import copy
 import ctypes
@@ -41,7 +44,7 @@ class Server:
             sock.bind(('127.0.0.1',0));self.port=sock.getsockname()[1]
         self.cmd=[str(a.server),'-m',str(a.fixtures/'qwen3.gguf'),'-ngl','0','-t','2','-c','256','-b','16','-ub','16','-np','1','--no-cache-idle-slots','--cache-ram','0','--metrics','--port',str(self.port),'--jinja','--chat-template-file',str(a.out/'template.jinja')]
         if mode:self.cmd+=['--spec-type','draft-'+mode,'-md',str(a.fixtures/(mode+'.gguf')),'--spec-draft-n-max','7','--spec-draft-n-min','1','--spec-draft-ngl','0']
-        if auto:self.cmd+=['--slot-save-path',str(self.store),'--slot-save-auto','--slot-save-block','1','--slot-save-min-tokens','1','--slot-save-context-min-tokens','1','--slot-restore-min-tokens','1','--slot-save-idle-seconds','0','--ctx-checkpoints','32','--checkpoint-min-step','0']
+        if auto:self.cmd+=['--slot-save-path',str(self.store),'--slot-save-auto','--slot-save-block','1','--slot-save-min-tokens','1','--slot-save-context-min-tokens','1','--slot-restore-min-tokens','1','--slot-save-idle-seconds','0','--slot-save-max-count','7','--ctx-checkpoints','32','--checkpoint-min-step','0']
         self.cmd+=list(extra)
     def req(self,path,body=None):
         req=urllib.request.Request('http://127.0.0.1:'+str(self.port)+path,None if body is None else json.dumps(body).encode(),headers={'Content-Type':'application/json'})
@@ -136,10 +139,11 @@ def growing_regression(a):
         prompt += [21]+[50]*10+[5,1]
         old_marks=[16,32]
         with Server(a,label,label,'dflash',True,extra=['--slot-save-block','16']) as s:
+            observations=[]
             for i,last in enumerate((127,145,163)):
                 before=s.metrics()
-                r=json.loads(s.req('/completion',{'prompt':prompt,'message_delimiters':DELIMITERS,'temperature':0,'top_k':1,'n_predict':4,'return_tokens':True,'cache_prompt':True}));t=r['timings']
-                reused=(0,127,145)[i] if changed else (0,143,161)[i]
+                r=json.loads(s.req('/completion',{'prompt':prompt,'message_delimiters':DELIMITERS,'temperature':0,'top_k':1,'n_predict':4,'n_probs':3,'return_tokens':True,'cache_prompt':True}));t=r['timings']
+                reused=(0,140,158)[i] if changed else (0,143,161)[i]
                 assert t['cache_n']==reused and t['prompt_n']==len(prompt)-reused,(label,i,t)
                 counts=tuple(x-y for x,y in zip(s.metrics(),before))
                 assert r['tokens']==[57]*4 and counts[1]>0 and counts[1]==t['draft_n_accepted'],(label,i,counts)
@@ -148,9 +152,17 @@ def growing_regression(a):
                 assert set(old_marks)<=set(s.marks()),(label,i,s.marks())
                 assert envelope(s.marks()[last])[0]==last
                 if changed and i:
-                    assert f'reused {reused} tokens from disk (RAM prefix match was {len(prompt)-18})' in s.logpath.read_text(errors='replace')
+                    # DFlash has no unpaired host carry; a safe native trim may
+                    # keep the deeper RAM prefix rather than load older disk KV.
+                    assert 'accepted paired speculative state' not in s.logpath.read_text(errors='replace')
+                observations.append((list(prompt),r))
                 print(label,i,'prompt',len(prompt),'reused',reused,'last saved',last,'accepted',counts[1],flush=True)
                 prompt += ([58]*4 if changed else r['tokens'])+[5,21]+[50]*10+[5,1]
+        with Server(a,label+'-oracle',label+'-oracle','dflash') as oracle:
+            for ids,actual in observations:
+                expected=json.loads(oracle.req('/completion',{'prompt':ids,'message_delimiters':DELIMITERS,
+                    'temperature':0,'top_k':1,'n_predict':4,'n_probs':3,'return_tokens':True,'cache_prompt':False}))
+                same(actual,expected)
 
 def swap_native_draft(dst,source):
     """Use a genuine different-type native draft payload (not fabricated state),
