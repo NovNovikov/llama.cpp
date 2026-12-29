@@ -86,6 +86,18 @@ llama serve -hf ggml-org/Qwen3.5-0.8B-GGUF
 - [Models](docs/models.md)
 - [Release process](docs/release.md)
 
+### CUDA host memory on Windows
+
+On Windows, CUDA host buffers are limited to half of physical system memory per process by default. Allocations that would exceed the limit fall back to ordinary CPU memory. This limit applies to CUDA host buffers, not to other pinned or locked allocations. `--load-mode mlock` separately locks model memory and can still put substantial pressure on the system.
+
+Set `GGML_CUDA_HOST_LIMIT_MIB` before starting the program to override the limit in MiB. For example, in PowerShell:
+
+```powershell
+$env:GGML_CUDA_HOST_LIMIT_MIB = '98304' # 96 GiB
+```
+
+Larger limits can improve transfer speed but leave less memory available to Windows and other programs. Set the value to `0` to use ordinary CPU memory for CUDA host buffers. `GGML_CUDA_NO_PINNED=1` also disables those allocations. On non-Windows systems the default remains unlimited unless the limit is explicitly set.
+
 ## Contributing
 
 - Contributors can open PRs
