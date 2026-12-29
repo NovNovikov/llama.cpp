@@ -4,7 +4,7 @@
 #include "ggml-alloc.h"
 
 #ifdef GGML_BACKEND_SHARED
-#    if defined(_WIN32) && !defined(__MINGW32__)
+#    if defined(_WIN32) && !defined(__MINGW32__) && !defined(GGML_IS_DEVICE_COMPILE)
 #        ifdef GGML_BACKEND_BUILD
 #            define GGML_BACKEND_API __declspec(dllexport) extern
 #        else
@@ -380,6 +380,7 @@ extern "C" {
     typedef enum ggml_backend_sched_prefetch_mode (*ggml_backend_sched_prefetch_callback)(const struct ggml_tensor * src, const struct ggml_tensor * dst, struct ggml_cgraph * graph, void * user_data);
 
     // Initialize a backend scheduler, backends with low index are given priority over backends with high index
+    // graph_size is the initial number of graph nodes, the scheduler grows to fit larger graphs
     GGML_API ggml_backend_sched_t ggml_backend_sched_new(ggml_backend_t * backends, ggml_backend_buffer_type_t * bufts, int n_backends, size_t graph_size, bool parallel, bool op_offload);
     GGML_API void                 ggml_backend_sched_free(ggml_backend_sched_t sched);
 
@@ -387,10 +388,10 @@ extern "C" {
     GGML_API void                 ggml_backend_sched_reserve_size(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph, size_t * sizes);
     GGML_API bool                 ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph); // returns success
 
-    // Make a new scheduler allocate its graphs in the compute buffers of parent, call it before the first reservation; the backends must use the same devices and buffer types
-    // The buffers grow to fit the graphs of the parent and of all the schedulers that share them, see ggml_gallocr_new_child
+    // Create a scheduler that allocates its graphs in the compute buffers of parent, the backends must use the same devices and buffer types
+    // The buffers grow to fit the graphs of the parent and of all its children, see ggml_gallocr_new_child
     // Schedulers that share buffers must not compute at the same time: the caller synchronizes one before the other uses the buffers
-    GGML_API void                 ggml_backend_sched_share_buffers(ggml_backend_sched_t sched, ggml_backend_sched_t parent);
+    GGML_API ggml_backend_sched_t ggml_backend_sched_new_child(ggml_backend_sched_t parent, ggml_backend_t * backends, ggml_backend_buffer_type_t * bufts, int n_backends, size_t graph_size, bool parallel, bool op_offload);
 
     // Returns false if not allocated yet, or if a scheduler that uses the same buffers reallocated them since: build and allocate the graph again
     GGML_API bool                 ggml_backend_sched_can_reuse(ggml_backend_sched_t sched);
@@ -407,6 +408,12 @@ extern "C" {
     // a reserve that leaves less than `headroom` bytes free on a device with a staging arena drops the host weight prefetch (0 = never),
     // default GGML_SCHED_PREFETCH_HEADROOM_MIB (512): for users whose memory measurement does not count the staging
     GGML_API void                       ggml_backend_sched_set_prefetch_headroom(ggml_backend_sched_t sched, size_t headroom);
+    // staging slots per backend of the host weight prefetch (GGML_SCHED_PREFETCH_DEPTH) from the next allocated graph on: a copy is issued up to
+    // depth - 1 splits before the split that reads it. depth 0: back to the initial value. Returns the depth in use
+    GGML_API int                        ggml_backend_sched_set_prefetch_depth(ggml_backend_sched_t sched, int depth);
+    // on: from the next allocated graph on, a prefetched copy that later splits read too keeps its staging slot until the last of them, as long as the
+    // slots suffice. off (default): such a copy is held by the graph allocator and made when its split starts
+    GGML_API void                       ggml_backend_sched_set_prefetch_hold(ggml_backend_sched_t sched, bool hold);
 
     GGML_API void                 ggml_backend_sched_set_tensor_backend(ggml_backend_sched_t sched, struct ggml_tensor * node, ggml_backend_t backend);
     GGML_API ggml_backend_t       ggml_backend_sched_get_tensor_backend(ggml_backend_sched_t sched, struct ggml_tensor * node);
@@ -449,6 +456,28 @@ extern "C" {
     // The caller owns the event and must wait immediately if the request is declined.
     GGML_API bool ggml_backend_sched_set_copy_wait(ggml_backend_sched_t sched, struct ggml_cgraph * graph, int i, ggml_backend_event_t event);
 
+    // From a copy callback only: skip nodes [0, i) of this split when their effect is already satisfied.
+    GGML_API bool ggml_backend_sched_set_split_offset(ggml_backend_sched_t sched, struct ggml_cgraph * graph, int i);
+
+    // Optional callback queried before a split runs when the next split on the same backend copies a host weight:
+    // if true, runs [start, *node_after), asynchronously reads *src to *dst and records *event on backend, then runs [*node_after, end),
+    // and skips synchronizing backend before the next split's weight copy callback (which must wait on *event itself).
+    typedef bool (*ggml_backend_sched_early_readback_callback)(
+            ggml_backend_t backend,
+            const struct ggml_cgraph * split_graph,
+            const struct ggml_cgraph * next_graph,
+            const struct ggml_tensor * next_weight,
+            const struct ggml_tensor * next_weight_cpy,
+            int * node_after,
+            const struct ggml_tensor ** src,
+            void ** dst,
+            ggml_backend_event_t * event,
+            void * user_data);
+    GGML_API void ggml_backend_sched_set_early_readback_callback(
+            ggml_backend_sched_t sched,
+            ggml_backend_sched_early_readback_callback callback,
+            void * user_data);
+
     // Set a callback to be called when the compute buffers of a graph are being reallocated
     GGML_API void                 ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_backend_sched_realloc_callback callback, void * user_data);
 
@@ -474,7 +503,15 @@ extern "C" {
     GGML_API size_t               ggml_backend_sched_get_compute_buffer_size(ggml_backend_sched_t sched, ggml_backend_t backend);
     // after ggml_backend_sched_release_buffers: allocate the compute buffer of a backend again at size bytes (see ggml_gallocr_alloc_released)
     GGML_API bool                 ggml_backend_sched_alloc_released(ggml_backend_sched_t sched, ggml_backend_t backend, size_t size);
+    GGML_API void                 ggml_backend_sched_raise_alloc_limit(ggml_backend_sched_t sched, size_t max_grow); // the limit is at least max_grow
     GGML_API size_t               ggml_backend_sched_get_alloc_over(ggml_backend_sched_t sched);
+    // While enabled (default off), the alloc limit also counts the host weight staging arena the graph still allocates, which comes
+    // out of the same free memory; get_alloc_pending returns those bytes for the last refused graph (0 if none)
+    GGML_API void                 ggml_backend_sched_set_alloc_limit_staging(ggml_backend_sched_t sched, bool enable);
+    GGML_API size_t               ggml_backend_sched_get_alloc_pending(ggml_backend_sched_t sched);
+    // re-enable the host weight prefetch of the backends that support it where it was dropped (a staging arena or a graph allocation
+    // failed for lack of device memory); returns how many backends were re-armed, 0 where there is no prefetch to re-arm
+    GGML_API int                  ggml_backend_sched_prefetch_rearm(ggml_backend_sched_t sched);
 
     //
     // Meta backend

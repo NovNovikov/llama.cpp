@@ -252,7 +252,7 @@ constant bool FC_pad_circular [[function_constant(FC_PAD + 0)]];
 
 // circular means on a torus, so the coordinates wrap around
 static inline int32_t wrap_around(int32_t coord, int32_t size) {
-    return (coord + size) % size;
+    return ((coord % size) + size) % size;
 }
 
 kernel void kernel_pad_f32(
@@ -539,6 +539,37 @@ template [[host_name("kernel_snake_f32")]]  kernel void kernel_snake<float>(cons
 template [[host_name("kernel_snake_f16")]]  kernel void kernel_snake<half>(constant ggml_metal_kargs_snake &, device const half *, device const float *, device const float *, device half *, uint, uint, uint);
 #if defined(GGML_METAL_HAS_BF16)
 template [[host_name("kernel_snake_bf16")]] kernel void kernel_snake<bfloat>(constant ggml_metal_kargs_snake &, device const bfloat *, device const float *, device const float *, device bfloat *, uint, uint, uint);
+#endif
+
+constant bool FC_snake_channels_first [[function_constant(FC_SNAKE + 0)]]; // x is [C, T], a / b collapse to [C, 1]
+constant bool FC_snake_div            [[function_constant(FC_SNAKE + 1)]]; // sin(a*x)^2 / b instead of sin(a*x)^2 * inv_b
+
+template <typename T>
+kernel void kernel_snake_ext(
+        constant ggml_metal_kargs_snake & args,
+        device const T     * x,
+        device const float * a,
+        device const float * b,
+        device       T     * dst,
+        uint         tgpig [[threadgroup_position_in_grid]],
+        uint         tpitg [[thread_position_in_threadgroup]],
+        uint         ntg   [[threads_per_threadgroup]]) {
+
+    const int idx = tgpig * ntg + tpitg;
+    if (idx >= args.T * args.C) {
+        return;
+    }
+
+    const int   c  = FC_snake_channels_first ? idx % args.C : idx / args.T;
+    const float xi = float(x[idx]);
+    const float si = sin(a[c] * xi);
+    dst[idx] = T(FC_snake_div ? xi + si * si / b[c] : xi + si * si * b[c]);
+}
+
+template [[host_name("kernel_snake_ext_f32")]]  kernel void kernel_snake_ext<float>(constant ggml_metal_kargs_snake &, device const float *, device const float *, device const float *, device float *, uint, uint, uint);
+template [[host_name("kernel_snake_ext_f16")]]  kernel void kernel_snake_ext<half>(constant ggml_metal_kargs_snake &, device const half *, device const float *, device const float *, device half *, uint, uint, uint);
+#if defined(GGML_METAL_HAS_BF16)
+template [[host_name("kernel_snake_ext_bf16")]] kernel void kernel_snake_ext<bfloat>(constant ggml_metal_kargs_snake &, device const bfloat *, device const float *, device const float *, device bfloat *, uint, uint, uint);
 #endif
 
 template<int N, typename src_t>

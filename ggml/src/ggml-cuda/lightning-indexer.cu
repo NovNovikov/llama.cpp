@@ -1,8 +1,12 @@
-#include "common.cuh"
+#include "common-arch.cuh"
+#include "common-context.cuh"
+#include "common-reduce.cuh"
+#include "common-math.cuh"
 #include "lightning-indexer.cuh"
-#include "fattn-common.cuh"
+#include "fattn-vec-quant.cuh"
 #include "convert.cuh"
 #include "mma.cuh"
+#include "wmma-f32.h"
 
 #include <atomic>
 
@@ -38,6 +42,7 @@ static __global__ void lightning_indexer_kernel_mma(
         size_t nbm1, size_t nbm2, size_t nbm3,
         int64_t nem3
     ) {
+    GGML_UNUSED_VARS(n_stream, n_batch, nb2, nbk1, nbw2, nbm2);
     constexpr int MMA_DIM = 16;
     constexpr int WAVE_SIZE = ggml_cuda_get_physical_warp_size();
     constexpr int THREADS_PER_BLOCK = WARPS_PER_BLOCK * WAVE_SIZE;
@@ -210,6 +215,7 @@ static __device__ __forceinline__ void lightning_indexer_vec_body(
         const int32_t * __restrict__ k_ids = nullptr // key i is row k_ids[i] of K
     ) {
 
+    GGML_UNUSED_VARS(n_stream, n_batch, nb2, nbk1, nbw2, nbm2);
     constexpr int K_VECS_PER_WARP = K_VECS_PER_BLOCK / WARPS_PER_BLOCK;
     constexpr int THREADS_PER_BLOCK = WARPS_PER_BLOCK * WARP_SIZE;
 
@@ -384,6 +390,7 @@ static __global__ void lightning_indexer_kernel_tile(
         int64_t nem3
     ) {
 
+    GGML_UNUSED_VARS(n_stream, nb2, nbk1, nbw2, nbm2);
     constexpr int THREADS_PER_BLOCK = WARPS_PER_BLOCK * WARP_SIZE;
     constexpr int TOKENS_PER_BLOCK  = LIGHTNING_INDEXER_TILE_TOKENS;
     constexpr int KEY_LANES         = THREADS_PER_BLOCK / TOKENS_PER_BLOCK;
@@ -761,6 +768,12 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const int cc     = ggml_cuda_info().devices[device].cc;
 
     GGML_ASSERT(k_ids == nullptr || (n_embd == 128 && n_head == 4 && n_batch < LIGHTNING_INDEXER_TILE_TOKENS));
+
+#ifdef GGML_USE_HIP
+    if (k_ids == nullptr && ggml_cuda_li_wmma_try(ctx, dst)) {
+        return;
+    }
+#endif // GGML_USE_HIP
 
     if (n_embd == 128 && n_head == 64) {
         if ((turing_mma_available(cc) || amd_mfma_available(cc) || amd_wmma_available(cc)) && k->type != GGML_TYPE_F32 && k->type != GGML_TYPE_BF16) {

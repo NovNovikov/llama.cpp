@@ -23,6 +23,30 @@ def fixture_create_server():
     return create_server()
 
 
+def test_accepted_draft_at_context_limit():
+    # The fixture already has the 128-context Stories draft. Use it on both sides
+    # so the two positions right at the boundary are accepted without synthetic ids.
+    server.model_file = server.model_draft
+    server.model_hf_repo = server.model_hf_file = None
+    server.n_ctx = 256
+    server.n_slots = 1
+    server.spec_draft_n_min = 1
+    server.spec_draft_n_max = 2
+    server.enable_ctx_shift = False
+    server.start()
+    seed = server.make_request("POST", "/tokenize", data={
+        "content": "Once upon a time there was a little girl", "add_special": True,
+    }).body["tokens"]
+    prompt = seed[:1] + (seed[1:] * 124)[:123]
+    res = server.make_request("POST", "/completion", data={
+        "prompt": prompt, "temperature": 0.0, "n_predict": 12, "return_tokens": True,
+    })
+    assert res.status_code == 200
+    assert res.body["timings"]["draft_n_accepted"] == 2
+    assert res.body["truncated"]
+    assert len(res.body["tokens"]) == 128 - len(prompt)
+
+
 def test_with_and_without_draft():
     global server
     request = {
@@ -178,6 +202,31 @@ def test_draft_n_ubatch_smaller_than_target():
     assert res_small.body["tokens"] == res_default.body["tokens"]
 
 
+def test_stop_on_last_context_token():
+    # Use the 128-token Stories fixture as the only model. No draft is needed.
+    server.model_file = server.model_draft
+    server.model_hf_repo = server.model_hf_file = None
+    server.model_draft = server.spec_type = None
+    server.n_slots = 1
+    server.n_ctx = 256
+    server.enable_ctx_shift = False
+    server.start()
+    seed = server.make_request("POST", "/tokenize", data={
+        "content": "Once upon a time there was a little girl", "add_special": True,
+    }).body["tokens"]
+    prompt = seed[:1] + (seed[1:] * 128)[:123]
+    req = {"prompt": prompt, "temperature": 0.0, "n_predict": 8, "cache_prompt": False}
+    ref = server.make_request("POST", "/completion", data=req).body
+    assert ref["tokens_predicted"] == 4 and ref["content"]
+    assert ref["stop_type"] == "limit" and ref["truncated"]
+    req["stop"] = [ref["content"]]
+    res = server.make_request("POST", "/completion", data=req).body
+    assert res["content"] == "" and res["stopping_word"] == ref["content"]
+    assert res["stop_type"] == "word" and not res["truncated"]
+    chunks = list(server.make_stream_request("POST", "/v1/completions", data={**req, "stream": True}))
+    assert chunks[-1]["choices"][0]["finish_reason"] == "stop"
+
+
 def test_slot_ctx_not_exceeded():
     global server
     server.n_ctx = 256
@@ -300,3 +349,163 @@ def test_mtp_repeated_request_is_identical():
     assert res_b.body["tokens"] == res_a.body["tokens"]
     assert res_b.body["timings"]["draft_n"] == res_a.body["timings"]["draft_n"]
     assert res_b.body["timings"]["draft_n_accepted"] == res_a.body["timings"]["draft_n_accepted"]
+
+
+@pytest.mark.parametrize("idle_save", [0, 1, 2])
+def test_mtp_state_comes_back_with_a_cached_prompt(monkeypatch, idle_save):
+    # Compare a continuation with the same one after an unrelated chat used the slot.
+    import time
+    monkeypatch.setenv("LLAMA_SERVER_IDLE_SAVE", str(idle_save))
+
+    def complete(prompt, n):
+        res = server.make_request("POST", "/completion", data={
+            "prompt": prompt, "n_predict": n, "temperature": 0.0,
+            "cache_prompt": True, "ignore_eos": True, "return_tokens": True,
+        })
+        assert res.status_code == 200
+        return res.body
+
+    def chats(detour):
+        global server
+        server = ServerPreset.small_test()
+        server.spec_type = "draft-mtp"
+        server.n_slots = 1
+        server.cache_ram = 512
+        server.start()
+        try:
+            out = []
+            for i, topic in ((9, "Say hello in French."), (20, "Write a list of fruits."), (25, "What is a book?")):
+                first = f"<|im_start|>user\n{topic}<|im_end|>\n<|im_start|>assistant\n"
+                head = complete(first, 12)["tokens"]
+                if detour:
+                    if idle_save:
+                        time.sleep(0.2)  # allow idle staging to start
+                    complete(f"Weather report {i}: rain in the north, sun in the south, wind from the west.", 6)
+                res = complete([first, *head, "<|im_end|>\n<|im_start|>user\nGo on.<|im_end|>\n<|im_start|>assistant\n"], 48)
+                assert res["timings"]["cache_n"] >= len(head)  # the first turn was not read again
+                assert res["timings"]["draft_n"] > 0
+                out.append((res["tokens"], res["timings"]["draft_n"], res["timings"]["draft_n_accepted"]))
+        finally:
+            server.stop()
+        return out
+
+    straight, resumed = chats(False), chats(True)
+    assert [r[0] for r in resumed] == [r[0] for r in straight]
+    assert resumed == straight
+
+
+def test_mtp_cached_prompt_from_disk_drafts_alike_after_any_chat(tmp_path, monkeypatch):
+    # a state on the disk has no hidden row of the drafter: the drafts must not depend on the chat that was in the slot before
+    monkeypatch.setenv("LLAMA_ARG_SPEC_DRAFT_P_MIN", "0.5")  # a small change of the drafter's chances shows in the length of the drafts
+    def complete(prompt, n):
+        res = server.make_request("POST", "/completion", data={
+            "prompt": prompt, "n_predict": n, "temperature": 0.0,
+            "cache_prompt": True, "ignore_eos": True, "return_tokens": True,
+        })
+        assert res.status_code == 200
+        return res.body
+
+    def chats(before, name):
+        global server
+        server = ServerPreset.small_test()
+        server.spec_type = "draft-mtp"
+        server.n_slots = 1
+        server.cache_ram = 512
+        (tmp_path / name).mkdir()
+        server.cache_disk = str(tmp_path / name)
+        server.cache_disk_min_tokens = 0
+        server.start()
+        try:
+            out = []
+            for topic in ("Say hello in French.", "Write a list of fruits.", "What is a book?", "Name three rivers.", "Count to ten."):
+                first = f"<|im_start|>user\n{topic}<|im_end|>\n<|im_start|>assistant\n"
+                head = complete(first, 12)["tokens"]
+                server.stop()  # writes the idle chat to the disk
+                server.start()
+                complete(before, 6)
+                # all but the last token come from the disk, the drafter reads that one beside its last row
+                res = complete([first, *head], 48)
+                out.append((res["tokens"], res["timings"]["cache_n"], res["timings"]["draft_n"], res["timings"]["draft_n_accepted"]))
+        finally:
+            server.stop()
+        return out
+
+    a = chats("Weather report: rain in the north, sun in the south, wind from the west.", "a")
+    b = chats("def fib(n):\n    return n if n < 2 else fib(n - 1) + fib(n - 2)\n", "b")
+    assert all(x[1] > 0 for x in a)
+    assert a == b
+
+
+def ngram_mtp_server():
+    global server
+    server = ServerPreset.small_test()
+    server.spec_type = "ngram-mod,draft-mtp"
+    server.n_slots = 1
+    server.spec_ngram_mod_n_min = 4
+    server.spec_ngram_mod_n_max = 16
+    server.start()
+
+
+def seeded(prompt, n, seed):
+    res = server.make_request("POST", "/completion", data={
+        "prompt": prompt, "n_predict": n, "temperature": 1.0, "seed": seed, "cache_prompt": False, "ignore_eos": True, "return_tokens": True,
+    })
+    assert res.status_code == 200
+    return res.body["tokens"], res.body["timings"]["draft_n"], res.body["timings"]["draft_n_accepted"]
+
+
+def test_ngram_mod_same_seed_same_reply(monkeypatch):
+    # the table of the n-gram drafter knows the first reply: a request with a fixed seed must not see it
+    monkeypatch.setenv("LLAMA_ARG_SPEC_DRAFT_SAMPLING", "probabilistic")
+    ngram_mtp_server()
+    for seed, topic in ((7, "Count to twenty."), (8, "Write a list of fruits."), (9, "What is a book?")):
+        prompt = f"<|im_start|>user\n{topic} Answer in short sentences, one after another, and number each of them please.<|im_end|>\n<|im_start|>assistant\n"
+        assert seeded(prompt, 96, seed) == seeded(prompt, 96, seed)
+
+
+def test_ngram_mod_learns_from_the_chat(monkeypatch):
+    # with a seed the table is made from the prompt of the request: it knows all earlier turns, as the shared one does
+    monkeypatch.setenv("LLAMA_ARG_SPEC_DRAFT_SAMPLING", "probabilistic")
+    first = "<|im_start|>user\nRepeat this: " + " ".join(f"{i} apples and {i + 1} pears" for i in range(1, 30)) + "<|im_end|>\n<|im_start|>assistant\n"
+
+    def chat(switch):
+        monkeypatch.setenv("LLAMA_SPEC_SEEDED_NGRAM", switch)
+        ngram_mtp_server()
+        try:
+            ids = server.make_request("POST", "/tokenize", data={"content": first, "add_special": True, "parse_special": True}).body["tokens"]
+            again = server.make_request("POST", "/tokenize", data={"content": "<|im_end|>\n<|im_start|>user\nOnce more.<|im_end|>\n<|im_start|>assistant\n", "parse_special": True}).body["tokens"]
+            out = [seeded(ids, 96, 5)]
+            ids = ids + out[0][0] + again
+            # the model writes the first reply again: a grammar would take the probabilities of the drafts away, so the start is given
+            out.append(seeded(ids + out[0][0][:40], 96, 5))
+        finally:
+            server.stop()
+        return out
+
+    assert chat("1") == chat("0")
+
+
+@pytest.mark.parametrize("params", [{"temperature": 0.0}, {"temperature": 0.8, "mirostat": 2, "mirostat_tau": 1.0}], ids=["greedy", "mirostat"])
+def test_mtp_confidence_after_sampling(monkeypatch, params):
+    # both let the drafter choose its best token: its confidence (p_min) must not be that of the temperature of an earlier request
+    global server
+    server = ServerPreset.small_test()
+    server.n_slots = 1
+    server.spec_type = "draft-mtp"
+    server.spec_draft_n_max = 3
+    monkeypatch.setenv("LLAMA_ARG_SPEC_DRAFT_SAMPLING", "probabilistic")
+    monkeypatch.setenv("LLAMA_ARG_SPEC_DRAFT_P_MIN", "0.5")
+    server.start()
+
+    def generate(**params):
+        res = server.make_request("POST", "/completion", data={
+            "prompt": "<|im_start|>user\nList three colors.<|im_end|>\n<|im_start|>assistant\n",
+            "n_predict": 48, "seed": 42, "ignore_eos": True, "cache_prompt": False, "return_tokens": True, **params,
+        })
+        assert res.status_code == 200
+        timing = res.body["timings"]
+        return res.body["tokens"], timing.get("draft_n", 0), timing.get("draft_n_accepted", 0)
+
+    alone = generate(**params)
+    assert generate(temperature=0.2)[1] > 0
+    assert generate(**params) == alone

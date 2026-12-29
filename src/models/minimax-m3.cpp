@@ -118,6 +118,28 @@ static int64_t msa_tokens_per_chunk(int64_t per_token_elems, int64_t n_tokens) {
     return std::max<int64_t>(1, std::min<int64_t>(n_tokens, max_elems / std::max<int64_t>(1, per_token_elems)));
 }
 
+llama_memory_i * llama_model_minimax_m3::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
+    // only sparse (MSA) layers carry an indexer key cache
+    llama_kv_cache::layer_filter_cb filter_idx =
+        [&](int32_t il) { return (uint32_t) il < hparams.n_layer() && hparams.is_indexer_full(il); };
+
+    return new llama_kv_cache_msa(
+            *this,
+            params.no_alloc,
+            params.type_k,
+            params.type_v,
+            !cparams.flash_attn,
+            cparams.offload_kqv,
+            cparams.kv_unified,
+            cparams.n_ctx_seq,
+            cparams.n_seq_max,
+            hparams.n_swa,
+            hparams.swa_type,
+            nullptr,
+            filter_idx,
+            nullptr);
+}
+
 std::unique_ptr<llm_graph_context> llama_model_minimax_m3::build_arch_graph(const llm_graph_params & params) const {
     return std::make_unique<graph>(params);
 }
@@ -471,6 +493,18 @@ llama_model_minimax_m3::graph::graph(const llm_graph_params & params) : llm_grap
                     cur = build_attn_msa_fa(Qcur, kfa, vfa, mfa, Gp, kq_scale, il);
                 } else {
                     // chunk tokens: backend kernels index with int32 and overflow past 2^31 elements
+                    if (mctx_cur->has_window()) {
+                        // each group is a stream of the attention below, which reads recent cells from the window only with all heads of
+                        // a cell in a row: take the rows out here
+                        ggml_tensor * ids = ggml_cast(ctx0, ggml_arange(ctx0, 0.0f, (float) (HKV*n_kv), 1.0f), GGML_TYPE_I32);
+                        if (ns > 1) {
+                            ids = ggml_repeat_4d(ctx0, ids, HKV*n_kv, ns, 1, 1);
+                        }
+                        for (ggml_tensor ** t : { &k, &v }) {
+                            ggml_tensor * all = ggml_get_rows(ctx0, ggml_view_3d(ctx0, *t, D, HKV*n_kv, ns, (*t)->nb[1], (*t)->nb[3], 0), ids);
+                            *t = ggml_reshape_4d(ctx0, ggml_cast(ctx0, all, GGML_TYPE_F16), D, HKV, n_kv, ns);
+                        }
+                    }
                     const int64_t n_chunk = msa_tokens_per_chunk(std::max<int64_t>(n_ps, n_kv)*Hd, n_tps);
                     std::vector<ggml_tensor *> outs;
                     for (int64_t st = 0; st < ns; ++st) {

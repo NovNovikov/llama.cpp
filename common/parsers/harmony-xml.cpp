@@ -1,8 +1,19 @@
 #include "parsers.h"
 
 // Harmony with XML tool calls: <|start|>assistant to=NAME<|channel|>analysis <|constrain|>xml<|message|><rfl:parameter name="KEY">\nVALUE\n</rfl:parameter>
-common_chat_params common_chat_params_init_harmony_xml(const common_chat_template &          tmpl,
-                                                       const autoparser::generation_params & inputs) {
+namespace {
+
+struct harmony_xml_dialect final : common_chat_dialect {
+    const char * name() const override { return "Harmony XML"; }
+
+    common_chat_params init(
+            const common_chat_template & tmpl,
+            const autoparser::generation_params & inputs) const override;
+};
+
+common_chat_params harmony_xml_dialect::init(
+        const common_chat_template & tmpl,
+        const autoparser::generation_params & inputs) const {
     common_chat_params data;
 
     data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
@@ -145,23 +156,7 @@ common_chat_params common_chat_params_init_harmony_xml(const common_chat_templat
                         arg_value = arg_string;
                     } else {
                         // grammar keeps only the string rule; the parser tries JSON first to type the value
-                        auto json_value = p.choice();
-                        if (types.has(common_chat_schema::TYPE_OBJECT)) {
-                            json_value |= p.json_object();
-                        }
-                        if (types.has(common_chat_schema::TYPE_ARRAY)) {
-                            json_value |= p.json_array();
-                        }
-                        if (types.has(common_chat_schema::TYPE_NUMBER) || types.has(common_chat_schema::TYPE_INTEGER)) {
-                            json_value |= p.json_number();
-                        }
-                        if (types.has(common_chat_schema::TYPE_BOOLEAN)) {
-                            json_value |= p.json_bool();
-                        }
-                        if (types.has(common_chat_schema::TYPE_NULL)) {
-                            json_value |= p.json_null();
-                        }
-                        arg_value = p.gbnf(p.atomic(p.tool_arg_json_value(json_value) + arg_close) | arg_string, "rfl-arg-string");
+                        arg_value = p.gbnf(p.atomic(p.tool_arg_json_value(p.json_value_of(types)) + arg_close) | arg_string, "rfl-arg-string");
                     }
 
                     arg_rules.push_back(p.rule(rule_name, p.tool_arg(arg_open + arg_value)));
@@ -217,4 +212,16 @@ common_chat_params common_chat_params_init_harmony_xml(const common_chat_templat
     }
 
     return data;
+}
+
+} // namespace
+
+std::unique_ptr<common_chat_dialect> common_chat_dialect_harmony_xml(const common_chat_template & tmpl) {
+    const auto & src = tmpl.source();
+    // Harmony XML tool calls, checked before the GPT-OSS JSON calls
+    if (src.find("<|channel|>") != std::string::npos && src.find("<|constrain|>xml") != std::string::npos &&
+        src.find("rfl:parameter") != std::string::npos) {
+        return std::make_unique<harmony_xml_dialect>();
+    }
+    return nullptr;
 }

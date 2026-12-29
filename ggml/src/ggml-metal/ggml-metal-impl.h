@@ -106,8 +106,17 @@
 #define N_R0_IQ4_XS 2
 #define N_SG_IQ4_XS 2
 
+#define N_R0_ID_Q4_K   4
+#define N_R0_ID_Q5_K   4
+#define N_R0_ID_Q6_K   4
+#define N_R0_ID_IQ4_XS 4
+#define N_R0_ID_SHORT_MAX 1024
+
 #define N_R0_TQ2_0 4
 #define N_SG_TQ2_0 2
+
+#define N_R0_TQ1_0 4
+#define N_SG_TQ1_0 2
 
 // function constants offsets
 #define FC_FLASH_ATTN_EXT_PAD          100
@@ -131,12 +140,14 @@
 #define FC_MOE_REDUCE                  1900
 #define FC_DSV4_HC                     2000
 #define FC_PAD                         2100
+#define FC_SNAKE                       2900
 #define FC_FLASH_ATTN_EXT_TENSOR       2200
 #define FC_LIGHTNING_INDEXER           2200
 #define FC_MUL_MV_MMA                  2300
 #define FC_TOP_K_MASK                  2400
 #define FC_GROUP_NORM                  2500
 #define FC_QSA_TOPK                    2700
+#define FC_IM2COL                      2800
 
 // op-specific constants
 #define OP_FLASH_ATTN_EXT_NQPSG 8
@@ -410,6 +421,19 @@ typedef struct {
     int32_t  nblocks;
 } ggml_metal_kargs_flash_attn_ext_kv_f16;
 
+// K/V blocks of a second type (ggml-fa-hot.h): rows of the pool
+#define GGML_METAL_FA_HOT_BLOCK 256
+
+typedef struct {
+    uint64_t nbk1;
+    uint64_t nbk2;
+    uint64_t nbv1;
+    uint64_t nbv2;
+    int32_t  n_map;    // blocks of cells per stream
+    int32_t  cache_q8; // q8_0, else q4_0
+    int32_t  pool_q8;
+} ggml_metal_kargs_flash_attn_ext_hot;
+
 // gather the K/V cache rows referenced by the kv_rows lists into contiguous F16 buffers
 typedef struct {
     int32_t  ne11;      // number of rows per list (n_kv_rows)
@@ -422,6 +446,17 @@ typedef struct {
     uint64_t nb21;      // V source strides (ne23 = 1)
     uint64_t nb22;
 } ggml_metal_kargs_flash_attn_ext_rows;
+
+// the same for whole chunks, only where a chunk is not one run of cache rows
+// dst: [first cache row of each chunk, -1 if gathered], then K at k_off and V at v_off, with the row strides of the cache
+typedef struct {
+    int32_t  ne11;      // number of rows per list (n_kv_rows)
+    int32_t  ne11_kv;   // number of rows of the cache
+    uint64_t k_off;
+    uint64_t v_off;
+    uint64_t nb11;      // bytes of one row, all heads
+    uint64_t nb21;
+} ggml_metal_kargs_flash_attn_ext_rows_chunk;
 
 typedef struct {
     int32_t  ne11;
@@ -729,6 +764,8 @@ typedef struct {
     int32_t  ne21; // n_tokens
     int32_t  ne20;  // n_expert_used
     uint64_t nb21;
+    int32_t  nr1;  // entries per tile
+    int32_t  nc;   // chunks of tokens
 } ggml_metal_kargs_mul_mm_id_map0;
 
 typedef struct {
@@ -837,6 +874,8 @@ typedef struct {
     int32_t  IL;
     int32_t  K;
     int32_t  s0;
+    int32_t  OL;
+    int32_t  OC;
     uint64_t nb0;
     uint64_t nb1;
 } ggml_metal_kargs_conv_transpose_1d;
@@ -950,6 +989,8 @@ typedef struct {
     int32_t  KH;
     int32_t  KW;
     int32_t  KHW; // KH * KW, pre-computed on CPU to save GPU resources
+    int32_t  OW;
+    int32_t  OH;
 } ggml_metal_kargs_im2col;
 
 typedef struct {
@@ -1191,6 +1232,24 @@ typedef struct {
     uint64_t nb83;
 } ggml_metal_kargs_gated_delta_net;
 
+// GGML_METAL_GDN_BLOCKS: tokens per block, state rows per simdgroup
+#define OP_GDN_BLOCK_NT 16
+#define OP_GDN_BLOCK_NR 16
+
+// the coefficients of a block of tokens for one value head (kernel_gdn_blocks_prep)
+#define OP_GDN_BLOCK_COEF_SIZE (2*2*OP_GDN_BLOCK_NT*OP_GDN_BLOCK_NT*2 + 2*OP_GDN_BLOCK_NT*4 + OP_GDN_BLOCK_NT*4 + 16)
+
+// GGML_METAL_CONV_ROWS: the short convolution of a prompt over token rows
+typedef struct {
+    int32_t  n_ch;
+    int32_t  n_tokens;
+    uint64_t nb_hc; // history: stride of a channel
+    uint64_t nb_ht; // history: stride of a token
+    uint64_t nb_x;  // rows
+    uint64_t nb_w;
+    uint64_t nb_d;
+} ggml_metal_kargs_conv_rows;
+
 typedef struct {
     int32_t  ne00;
     int32_t  ne01;
@@ -1232,6 +1291,16 @@ typedef struct {
     uint64_t nb2;
     uint64_t nb3;
 } ggml_metal_kargs_get_rows;
+
+// rows of a K/V cache and its pool (ggml_get_rows_set_hot)
+typedef struct {
+    uint64_t nbh0;     // head of a pool row
+    uint64_t nbh1;     // cell of the pool
+    int32_t  n_head;
+    int32_t  n_map;
+    int32_t  cache_q8; // q8_0, else q4_0
+    int32_t  pool_q8;
+} ggml_metal_kargs_get_rows_hot;
 
 typedef struct {
     int32_t  nk0;

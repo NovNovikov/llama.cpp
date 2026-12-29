@@ -508,6 +508,8 @@ def test_two_generations_that_do_not_fit_together_both_finish(knob):
 def test_a_request_that_cannot_be_helped_gets_the_context_error_and_the_server_lives(knob):
     if knob == "ram-0":
         os.environ["LLAMA_ARG_PREEMPT_RAM"] = "0"
+        # upstream's pause and recompute would help this pair, turn it off to get the error path
+        server.no_kv_unified_preempt = True
     else:
         os.environ["LLAMA_SERVER_PREEMPT_PLANNER"] = "off"
     _start(n_ctx=256)
@@ -531,18 +533,27 @@ def test_a_request_that_cannot_be_helped_gets_the_context_error_and_the_server_l
     assert after.body["timings"]["predicted_n"] == 8
 
 
-def test_a_server_that_never_asked_for_parking_behaves_as_upstream():
-    """--preempt-ram defaults to 0, so a unified-cache server started without it parks nothing."""
+@pytest.mark.parametrize("kv_unified_preempt", [True, False])
+def test_a_server_that_never_asked_for_parking_behaves_as_upstream(kv_unified_preempt):
+    """--preempt-ram defaults to 0, so a unified-cache server started without it parks nothing: a full cache is left to
+    upstream's --kv-unified-preempt (pause and recompute, on by default), or fails the requests with --no-kv-unified-preempt."""
     os.environ.pop("LLAMA_ARG_PREEMPT_RAM", None)
+    server.no_kv_unified_preempt = not kv_unified_preempt
     _start(n_ctx=256)
 
     text = _log()
     assert "preemption:" not in text, "a server that did not ask for parking announced it"
 
-    assert _complete_together(110, (120, 60)).status_code != 200
+    response = _complete_together(110, (120, 60))
 
     text = _log()
-    assert "Context size has been exceeded" in text
+    if kv_unified_preempt:
+        assert response.status_code == 200, response.body
+        assert "Context size has been exceeded" not in text
+        assert "recomputed" in text and "resuming the request" in text
+    else:
+        assert response.status_code != 200
+        assert "Context size has been exceeded" in text
     _assert_nothing_parked(text)
     assert "last resort" not in text, "the retry ladder consulted the planner"
     assert "GGML_ASSERT" not in text
@@ -550,6 +561,7 @@ def test_a_server_that_never_asked_for_parking_behaves_as_upstream():
     metrics = _metrics()
     assert metrics["n_preempt_total"] == 0
     assert metrics["preempt_ram_bytes"] == 0
+    assert (metrics["kv_preemptions_total"] >= 1) == kv_unified_preempt
 
     after = _complete(8)
     assert after.status_code == 200
@@ -875,25 +887,33 @@ def test_a_hybrid_model_parks_synchronously():
     _assert_recovered(text, "preempted on request")
 
 
+def _usable_model(src: str) -> str:
+    """A copy the server loads with several slots: the generated files carry pooling and decoder keys with their "not set" values, and the server
+    refuses the first and takes one slot for the second, so these keys get a name nobody reads."""
+    data = bytearray(open(src, "rb").read())
+    for key in (b".pooling_type", b".decoder_start_token_id", b".decoder_block_count"):
+        i = data.find(key)
+        if i > 0:
+            data[i:i + len(key)] = key[:-1] + b"X"
+    fd, path = tempfile.mkstemp(suffix=".gguf")
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+    _scratch.append(path)
+    return path
+
+
 def _generated_model(arch: str, name: str) -> str:
     """A model made by test-llama-archs beside the server binary; LLAMA_SERVER_TEST_GENERATED_MODELS names a directory that already holds it."""
     have = os.environ.get("LLAMA_SERVER_TEST_GENERATED_MODELS")
     if have:
-        return os.path.join(have, f"{name}.gguf")
+        return _usable_model(os.path.join(have, f"{name}.gguf"))
     gen = os.path.join(os.path.dirname(os.environ.get("LLAMA_SERVER_BIN_PATH", "../../../build/bin/llama-server")),
                        "test-llama-archs.exe" if os.name == "nt" else "test-llama-archs")
     if not os.path.exists(gen):
         pytest.skip("build test-llama-archs, or set LLAMA_SERVER_TEST_GENERATED_MODELS to a directory of its models")  # ty: ignore[too-many-positional-arguments]
-    out = tempfile.mkdtemp()
-    subprocess.run([gen, "-a", f"^{arch}$", "-s", "2981215097", "-o", out], check=True, capture_output=True, timeout=300)
-    fd, path = tempfile.mkstemp(suffix=".gguf")
-    os.close(fd)
-    _scratch.append(path)
-    os.replace(os.path.join(out, f"{name}.gguf"), path)
-    for f in os.listdir(out):
-        os.remove(os.path.join(out, f))
-    os.rmdir(out)
-    return path
+    with tempfile.TemporaryDirectory() as out:
+        subprocess.run([gen, "-a", f"^{arch}$", "-s", "2981215097", "-o", out], check=True, capture_output=True, timeout=300)
+        return _usable_model(os.path.join(out, f"{name}.gguf"))
 
 
 @pytest.mark.parametrize("arch,name,shared", [("deepseek4", "deepseek4-moe", False), ("llama", "llama-dense", True)])
@@ -1140,7 +1160,7 @@ def test_a_swap_park_is_not_reported_as_a_recompute():
 
 
 def _stream_responses(n_predict: int, prompt: str) -> dict:
-    """One streaming /v1/responses request: the data of its response.completed event."""
+    """One streaming /v1/responses request: the data of its final event (response.incomplete when max_output_tokens ends it)."""
     url = f"http://{server.server_host}:{server.server_port}/v1/responses"
     res = requests.post(url, json={
         "model": "test", "input": prompt, "max_output_tokens": n_predict,
@@ -1152,9 +1172,9 @@ def _stream_responses(n_predict: int, prompt: str) -> dict:
         line = raw.decode("utf-8")
         if line.startswith("data: "):
             data = json.loads(line[6:])
-            if data.get("type") == "response.completed":
+            if data.get("type") in ("response.completed", "response.incomplete"):
                 completed = data
-    assert completed is not None, "the stream never reached response.completed"
+    assert completed is not None, "the stream never reached response.completed or response.incomplete"
     return completed
 
 
@@ -1649,7 +1669,9 @@ def test_fcfs_resumes_parked_requests_in_arrival_order():
         assert resumed.index(middle) < resumed.index(newest), resumed
 
 
-def test_fcfs_runs_the_oldest_to_the_end_of_the_window_beside_a_held_prompt():
+def test_fcfs_runs_the_oldest_to_the_end_of_the_window_beside_a_held_prompt(monkeypatch):
+    # with LLAMA_SERVER_PASS_PAUSED the short request would pass the parked one instead of being held
+    monkeypatch.setenv("LLAMA_SERVER_PASS_PAUSED", "0")
     os.environ["LLAMA_ARG_PREEMPT_POLICY"] = "fcfs"
     # a long window: the tiny model decodes thousands of tokens a second, and the park must last long enough to be seen;
     # not longer, since a loaded CI runner prefills and decodes it hundreds of times slower
@@ -1742,21 +1764,23 @@ def test_oversubscribed_bounded_chats_are_not_time_sliced():
 # The contract the Studio side reads (keep in step with its server-preempt patch): /props.preempt {enabled, ram_mib,
 # notices, policy}; it arms only on enabled, ram_mib != 0 and notices >= 2. The server itself reports enabled false
 # without --kv-unified, with one slot, with --preempt-ram 0 (the default), on a cache whose sequences do not share cells
-# (deepseek4) and on a pure recurrent model; -1 means no limit. --help names the flags.
+# (deepseek4 with LLAMA_DSV4_UNIFIED_KV=0; its row pools do share) and on a pure recurrent model; -1 means no limit. --help names the flags.
 _STUDIO_KEYS = {"enabled", "ram_mib", "notices", "policy"}
 
 
 @pytest.mark.parametrize("case,enabled,ram_mib", [
     ("default", False, 0), ("ram", True, 8192), ("unlimited", True, -1), ("ram-0", False, 0),
-    ("one-slot", False, 8192), ("split-cache", False, 8192), ("deepseek4", False, 64), ("recurrent", False, 8192),
+    ("one-slot", False, 8192), ("split-cache", False, 8192), ("deepseek4", False, 64), ("deepseek4-pool", True, 64), ("recurrent", False, 8192),
 ])
 def test_studio_contract_props(case, enabled, ram_mib):
     if case == "default":
         os.environ.pop("LLAMA_ARG_PREEMPT_RAM", None)
     elif case in ("unlimited", "ram-0"):
         os.environ["LLAMA_ARG_PREEMPT_RAM"] = "-1" if case == "unlimited" else "0"
-    elif case == "deepseek4":
+    elif case.startswith("deepseek4"):
         os.environ["LLAMA_ARG_PREEMPT_RAM"] = "64"
+        if case == "deepseek4":
+            os.environ["LLAMA_DSV4_UNIFIED_KV"] = "0"
         server.model_file = _generated_model("deepseek4", "deepseek4-moe")
         server.model_hf_repo = server.model_hf_file = None
     elif case == "recurrent":
@@ -1766,7 +1790,7 @@ def test_studio_contract_props(case, enabled, ram_mib):
         server.n_slots = 1
     if case == "split-cache":
         server.kv_unified = False
-    _start(n_ctx=256, **({"fa": "on", "n_gpu_layer": 0} if case == "deepseek4" else {}))
+    _start(n_ctx=256, **({"fa": "on", "n_gpu_layer": 0} if case.startswith("deepseek4") else {}))
     preempt = server.make_request("GET", "/props").body["preempt"]
     assert _STUDIO_KEYS <= set(preempt), preempt
     assert preempt["enabled"] is enabled

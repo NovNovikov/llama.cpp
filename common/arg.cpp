@@ -740,9 +740,40 @@ void common_models_handler_apply(common_models_handler & handler, common_params 
 // CLI argument parsing functions
 //
 
+// one-time move of config.ini out of the old config directory
+// its service files stay: a service of an older build may still use them, a new one writes its own
+static void migrate_legacy_config(const std::filesystem::path & from, const std::filesystem::path & to) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (!fs::exists(from, ec)) {
+        return;
+    }
+    // check symlink_status so a dangling symlink at the destination is not overwritten
+    if (fs::exists(fs::symlink_status(to, ec))) {
+        return;
+    }
+    ec.clear();
+    common_create_directories(to.parent_path(), ec);
+    if (ec) {
+        LOG_WRN("failed to create %s: %s\n", to.parent_path().string().c_str(), ec.message().c_str());
+        return;
+    }
+    fs::rename(from, to, ec);
+    if (!ec) {
+        LOG_INF("moved %s to %s\n", from.string().c_str(), to.string().c_str());
+        return;
+    }
+    // another process starting at the same time may have moved it already
+    std::error_code to_ec;
+    if (fs::exists(to, to_ec)) {
+        return;
+    }
+    LOG_WRN("failed to move %s to %s: %s\n", from.string().c_str(), to.string().c_str(), ec.message().c_str());
+}
+
 // apply config files (if present), a later file overrides an earlier one:
-// 1. system-wide: /etc/llama.cpp/config.ini (%PROGRAMDATA%\llama.cpp\config.ini on windows)
-// 2. user-level: ${XDG_CONFIG_HOME:-~/.config}/llama.cpp/config.ini (%APPDATA%\llama.cpp\config.ini on windows)
+// 1. system-wide: /etc/llama/config.ini (%PROGRAMDATA%\llama\config.ini on windows), after the old llama.cpp folder
+// 2. user-level: ${XDG_CONFIG_HOME:-~/.config}/llama/config.ini (%APPDATA%\llama\config.ini on windows)
 static void common_params_apply_system_config(common_params & params, llama_example ex) {
     std::vector<std::filesystem::path> paths;
 
@@ -750,13 +781,24 @@ static void common_params_apply_system_config(common_params & params, llama_exam
     const std::filesystem::path program_data = common_get_env("PROGRAMDATA");
     if (!program_data.empty()) {
         paths.push_back(program_data / "llama.cpp" / "config.ini");
+        paths.push_back(program_data / "llama" / "config.ini");
     }
 #else
     paths.push_back("/etc/llama.cpp/config.ini");
+    paths.push_back("/etc/llama/config.ini");
 #endif
 
     try {
-        paths.push_back(fs_get_config_directory() / "config.ini");
+        const std::filesystem::path legacy = fs_get_legacy_config_directory() / "config.ini";
+        const std::filesystem::path user   = fs_get_config_directory() / "config.ini";
+        migrate_legacy_config(legacy, user);
+        std::error_code ec;
+        if (std::filesystem::exists(user, ec)) {
+            paths.push_back(user);
+        } else if (std::filesystem::exists(legacy, ec)) {
+            // fallback if the move failed (e.g. read-only mount or cross-device rename)
+            paths.push_back(legacy);
+        }
     } catch (const std::exception & e) {
         LOG_DBG("cannot read user-level config file, skipping: %s\n", e.what());
     }
@@ -1395,6 +1437,12 @@ static std::vector<std::string> parse_csv_row(const std::string& input) {
     return fields;
 }
 
+// skip optimization here to reduce compile time, especially with ASan
+#if defined(__clang__)
+__attribute__((optnone))
+#elif defined(__GNUC__)
+__attribute__((optimize("O0")))
+#endif
 common_params_context common_params_parser_init(common_params & params, llama_example ex, void(*print_usage)(int, char **)) {
     // per-example default params
     // we define here to make sure it's included in llama-gen-docs
@@ -1525,6 +1573,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             if (params.cpuparams.n_threads <= 0) {
                 params.cpuparams.n_threads = std::thread::hardware_concurrency();
             }
+            params.moe_cache_fit_keep.threads = true;
         }
     ).set_env("LLAMA_ARG_THREADS"));
     add_opt(common_arg(
@@ -1535,6 +1584,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             if (params.cpuparams_batch.n_threads <= 0) {
                 params.cpuparams_batch.n_threads = std::thread::hardware_concurrency();
             }
+            params.moe_cache_fit_keep.threads_batch = true;
         }
     ));
     add_opt(common_arg(
@@ -1674,6 +1724,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         string_format("logical maximum batch size (default: %d)", params.n_batch),
         [](common_params & params, int value) {
             params.n_batch = value;
+            params.moe_cache_fit_keep.n_batch = true;
         }
     ).set_env("LLAMA_ARG_BATCH"));
     add_opt(common_arg(
@@ -1682,6 +1733,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params, int value) {
             params.n_ubatch     = value;
             params.n_ubatch_set = true;
+            params.moe_cache_fit_keep.n_ubatch = true;
         }
     ).set_env("LLAMA_ARG_UBATCH"));
     add_opt(common_arg(
@@ -1736,13 +1788,55 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_RAM").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
+        {"-cdisk", "--cache-disk"}, "PATH",
+        "experimental: directory of the disk prompt cache: the prompts that are dropped from the RAM cache are saved there and loaded back when needed, also after a restart (default: disabled, requires cache-ram)",
+        [](common_params & params, const std::string & value) {
+            if (!fs_is_directory(value)) {
+                throw std::invalid_argument("not a directory: " + value);
+            }
+            params.cache_disk_path = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_DISK").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-disk-max-size"}, "N",
+        string_format("set the maximum size of the disk prompt cache directory in MiB, the oldest files are removed first (default: %d, -1 - no limit)", params.cache_disk_max_size_mib),
+        [](common_params & params, int value) {
+            if (value == 0 || value < -1) {
+                throw std::invalid_argument("cache-disk-max-size must be positive or -1 (no limit)");
+            }
+            params.cache_disk_max_size_mib = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_DISK_MAX_SIZE").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-disk-min-tokens"}, "N",
+        string_format("minimum number of tokens for a prompt to be saved to the disk prompt cache, and to gain when one is loaded, fewer tokens are faster to process again than to load (default: %d)", params.cache_disk_min_tokens),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("cache-disk-min-tokens must be non-negative");
+            }
+            params.cache_disk_min_tokens = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_DISK_MIN_TOKENS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--preempt-ram"}, "N",
         string_format("with a unified KV cache, park a slot in host RAM instead of failing every slot when the cache fills; "
-            "N is the maximum host RAM for parked sequences in MiB (default: %d - disabled, -1 - no limit)", params.preempt_ram_mib),
+            "N is the maximum host RAM for parked sequences in MiB, a value other than 0 turns off --kv-unified-preempt (default: %d - disabled, -1 - no limit)", params.preempt_ram_mib),
         [](common_params & params, int value) {
             params.preempt_ram_mib = value;
         }
     ).set_env("LLAMA_ARG_PREEMPT_RAM").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--kv-resident-seqs"}, "N",
+        "with --kv-unified and --preempt-ram: size the SWA cache for the windows of N sequences, so N = 1 gives one user the\n"
+        "SWA memory of -np 1; more users run batched while their windows fit and the others are parked in host RAM until\n"
+        "there is room (default: 0 = a window per slot)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.n_seq_resident = value;
+        }
+    ).set_env("LLAMA_ARG_KV_RESIDENT_SEQS").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"--preempt-policy"}, "{fcfs}",
         string_format("which slot is parked when the cache fills: fcfs parks the most recently arrived request and resumes "
@@ -1774,6 +1868,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_KV_UNIFIED").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_PERPLEXITY, LLAMA_EXAMPLE_BATCHED, LLAMA_EXAMPLE_BENCH, LLAMA_EXAMPLE_PARALLEL, LLAMA_EXAMPLE_SPECULATIVE}));
     add_opt(common_arg(
+        {"--kv-offload-dir"}, "DIR",
+        "keep the K/V of sparse attention layers in a file in DIR, mapped to host memory (errors on unsupported models; Linux and macOS only, default: off)",
+        [](common_params & params, const std::string & value) {
+            params.kv_offload_dir = value;
+        }
+    ).set_env("LLAMA_ARG_KV_OFFLOAD_DIR"));
+    add_opt(common_arg(
         {"--cache-idle-slots"},
         {"--no-cache-idle-slots"},
         "save idle slots to the prompt cache on new task, and clear them when using unified KV (default: enabled, requires cache-ram)",
@@ -1781,6 +1882,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.cache_idle_slots = value;
         }
     ).set_env("LLAMA_ARG_CACHE_IDLE_SLOTS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--kv-unified-preempt"},
+        {"--no-kv-unified-preempt"},
+        string_format("when the unified KV cache is full, pause the newest request and recompute it later instead of failing (default: %s, but off with context shift; requires unified KV)", params.kv_unified_preempt ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.kv_unified_preempt = value;
+            params.kv_unified_preempt_set = value;
+        }
+    ).set_env("LLAMA_ARG_KV_UNIFIED_PREEMPT").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"--context-shift"},
         {"--no-context-shift"},
@@ -2769,6 +2879,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             else if (value == "mmap+mlock") { params.load_mode = LLAMA_LOAD_MODE_MMAP_MLOCK; }
             else if (value == "dio")        { params.load_mode = LLAMA_LOAD_MODE_DIRECT_IO;  }
             else { throw std::invalid_argument("invalid value"); }
+            params.moe_cache_fit_keep.load_mode = true;
         }
     ).set_env("LLAMA_ARG_LOAD_MODE"));
     add_opt(common_arg(
@@ -2865,6 +2976,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 throw std::invalid_argument("invalid value");
             }
             params.moe_cache_cpu_share = share;
+            params.moe_cache_fit_keep.cpu_share = true;
         }
     ).set_env("LLAMA_ARG_MOE_CACHE_CPU_SHARE"));
     add_opt(common_arg(
@@ -2879,6 +2991,62 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.kv_resident = value;
         }
     ).set_env("LLAMA_ARG_KV_RESIDENT"));
+    add_opt(common_arg(
+        {"--kv-window"}, "N|on|off",
+        string_format("KV window: keep the last N tokens of each sequence in --kv-window-type and only convert them to the type of the\n"
+        "cache (-ctk / -ctv q4_0) when they get older; needs flash attention (default: off, 'on' = %d)", LLAMA_KV_WINDOW_DEFAULT),
+        [](common_params & params, const std::string & value) {
+            if (value == "on") {
+                params.kv_window = LLAMA_KV_WINDOW_DEFAULT;
+            } else if (value == "off" || value.empty()) { // empty: LLAMA_ARG_KV_WINDOW= in the environment
+                params.kv_window = -1;
+            } else {
+                size_t pos = 0;
+                params.kv_window = std::stoi(value, &pos);
+                if (pos != value.size()) {
+                    throw std::invalid_argument("invalid value");
+                }
+            }
+        }
+    ).set_env("LLAMA_ARG_KV_WINDOW"));
+    add_opt(common_arg(
+        {"--kv-sinks"}, "N",
+        string_format("KV window: the first N tokens of each sequence stay in --kv-window-type as well (default: %d)", params.kv_sinks),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.kv_sinks = value;
+        }
+    ).set_env("LLAMA_ARG_KV_SINKS"));
+    add_opt(common_arg(
+        {"--kv-window-slots"}, "N",
+        string_format("KV window: slots whose recent tokens are in device memory at the same time. Those of a slot that waits go to host memory and\n"
+        "come back unchanged; more slots at once get more device memory if it is free, else they take turns (default: %d, 0 = all slots)", params.kv_window_slots),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.kv_window_slots = value;
+        }
+    ).set_env("LLAMA_ARG_KV_WINDOW_SLOTS"));
+    add_opt(common_arg(
+        {"--kv-window-type"}, "TYPE",
+        string_format("KV window: type of the recent tokens, q8_0 or f16 (default: %s)", ggml_type_name(params.type_kv_window)),
+        [](common_params & params, const std::string & value) {
+            params.type_kv_window = kv_cache_type_from_str(value);
+            if (params.type_kv_window != GGML_TYPE_Q8_0 && params.type_kv_window != GGML_TYPE_F16) {
+                throw std::invalid_argument("invalid value");
+            }
+        }
+    ).set_env("LLAMA_ARG_KV_WINDOW_TYPE"));
+    add_opt(common_arg(
+        {"--moe-cache-fit"},
+        "pick the MoE cache arguments that are not given from the free memory and the CPUs: the experts kept in the CPU, --moe-cache-mib, --load-mode, --threads, --threads-batch, --ubatch-size and --batch-size",
+        [](common_params & params) {
+            params.moe_cache_fit = true;
+        }
+    ).set_env("LLAMA_ARG_MOE_CACHE_FIT"));
     add_opt(common_arg(
         {"-ncffn", "--n-cpu-ffn"}, "N",
         "keep the dense FFN weights of the first N layers in the CPU\n"
@@ -3338,6 +3506,20 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         string_format("parse special tokens (chat, tool, etc) (default: %s)", params.parse_special ? "true" : "false"),
         [](common_params & params) {
             params.parse_special = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_IMATRIX}));
+    add_opt(common_arg(
+        {"--dkl-probe"},
+        string_format("measure the degrade-one delta-KL of each tensor (default: %s)", params.dkl_probe ? "true" : "false"),
+        [](common_params & params) {
+            params.dkl_probe = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_IMATRIX}));
+    add_opt(common_arg(
+        {"--probe-chunks"}, "N",
+        string_format("number of chunks the probe scores per tensor (default: %d)", params.n_probe_chunks),
+        [](common_params & params, int value) {
+            params.n_probe_chunks = value;
         }
     ).set_examples({LLAMA_EXAMPLE_IMATRIX}));
     add_opt(common_arg(
@@ -3848,6 +4030,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MODELS_MEMORY_MARGIN"));
     add_opt(common_arg(
+        {"--service-sock"}, "PATH",
+        "for router server, UNIX socket (ending in .sock) of the service API used by 'llama service' (default: disabled)",
+        [](common_params & params, const std::string & value) {
+            if (!string_ends_with(value, ".sock")) {
+                throw std::invalid_argument("--service-sock path must end with .sock");
+            }
+            // service.json keeps the path for clients started from any directory
+            params.service_sock = std::filesystem::absolute(value).string();
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SERVICE_SOCK"));
+    add_opt(common_arg(
         {"--models-autoload"},
         {"--no-models-autoload"},
         string_format("for router server, whether to automatically load models (default: %s)", params.models_autoload ? "enabled" : "disabled"),
@@ -3863,6 +4056,19 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.use_jinja = value;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_MTMD}).set_env("LLAMA_ARG_JINJA"));
+    add_opt(common_arg(
+        {"--prompt-hints"}, "[on|off]",
+        string_format("add tool-choice hints to chat prompts ('on' or 'off', default: '%s')", params.prompt_hints ? "on" : "off"),
+        [](common_params & params, const std::string & value) {
+            if (is_truthy(value)) {
+                params.prompt_hints = true;
+            } else if (is_falsey(value)) {
+                params.prompt_hints = false;
+            } else {
+                throw std::invalid_argument("error: expected 'on' or 'off'");
+            }
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_PROMPT_HINTS"));
     add_opt(common_arg(
         {"--reasoning-format"}, "FORMAT",
         "controls whether thought tags are allowed and/or extracted from the response, and in which format they're returned; one of:\n"
@@ -3980,6 +4186,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.prefill_assistant = value;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_PREFILL_ASSISTANT"));
+    add_opt(common_arg(
+        {"--chat-input-special"},
+        {"--no-chat-input-special"},
+        string_format("experimental: whether to parse special tokens from user input messages in chat completions, does not affect the raw /completions endpoint (default: %s)\n"
+                      "note: this is not a security feature, do not rely on it to prevent prompt injection", params.chat_input_special ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.chat_input_special = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_CHAT_INPUT_SPECIAL"));
     add_opt(common_arg(
         {"-sps", "--slot-prompt-similarity"}, "SIMILARITY",
         string_format("how much the prompt of a request must match the prompt of a slot in order to use that slot (default: %.2f, 0.0 = disabled)\n", params.slot_prompt_similarity),

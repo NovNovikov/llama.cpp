@@ -316,6 +316,10 @@ struct llama_hparams {
     uint32_t n_embd_out_impl = 0;
 
     uint32_t dspark_context_rank = 0;
+    // width of the hidden state read by the NextN/MTP head (0 = use n_embd_out())
+    // e.g. hyper-connection models pass all hc residual streams
+    uint32_t n_embd_nextn_impl = 0;
+
     // output vocabulary size (0 = use the tokenizer vocabulary size)
     uint32_t n_vocab_out_impl = 0;
 
@@ -373,6 +377,8 @@ struct llama_hparams {
     uint32_t indexer_kpool     = 0; // k-pool size
     bool     indexer_kpool_select_tail = true;
     // head-size slots per cached indexer row, the last one holds the pooled key
+    // 1 (qwen4exp with LLAMA_QSA_POOL_INPLACE=1): a row is the raw key until its block is complete, then the row of the
+    // block's last member holds the pooled key
     uint32_t indexer_kpool_row = 3;
     // pools are consecutive cells in sequence order, not runs of consecutive positions
     bool     indexer_kpool_by_order = false;
@@ -535,6 +541,9 @@ struct llama_hparams {
 
     // dimension of output embeddings
     uint32_t n_embd_out() const;
+
+    // dimension of the hidden state read by the NextN/MTP head
+    uint32_t n_embd_nextn() const;
 
     // dimension of key/value embeddings for each head (per layer)
     uint32_t n_embd_head_k(uint32_t il = 0) const;

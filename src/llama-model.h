@@ -1,9 +1,11 @@
 #pragma once
 
 #include "llama.h"
+#include "llama-draft-head-extra.h"
 #include "llama-arch.h"
 #include "llama-graph.h"
 #include "llama-hparams.h"
+#include "llama-lookahead.h"
 #include "llama-memory.h"
 #include "llama-vocab.h"
 
@@ -118,7 +120,7 @@ enum llm_type {
     LLM_TYPE_10B_128x3_66B,
     LLM_TYPE_57B_A14B,
     LLM_TYPE_816B_A42B,
-    LLM_TYPE_78B_A3_5B,  // Kolibri1
+    LLM_TYPE_78B_A3_5B,  // Bienenelfe1
     LLM_TYPE_17B_16E, // llama4 Scout
     LLM_TYPE_17B_128E, // llama4 Maverick
     LLM_TYPE_A13B,
@@ -170,7 +172,7 @@ std::string llama_rope_section_order_name(llama_rope_section_order rope_section_
 
 // Map a GGUF activation-name string to llm_ffn_op_type. Returns `fallback` if
 // the string is empty or not recognized.
-llm_ffn_op_type llm_ffn_op_type_from_string(const std::string & name, llm_ffn_op_type fallback);
+llm_ffn_op_type llm_ffn_op_type_from_string(const std::string & name, llm_ffn_op_type fallback, bool force_gated = true);
 
 struct llama_layer_posnet {
     // resnet
@@ -296,6 +298,8 @@ struct llama_layer {
     struct ggml_tensor * attn_post_norm  = nullptr;
     struct ggml_tensor * ffn_sub_norm    = nullptr;
     struct ggml_tensor * attn_norm_cross = nullptr;
+    struct ggml_tensor * attn_q_norm_cross = nullptr;
+    struct ggml_tensor * attn_k_norm_cross = nullptr;
     struct ggml_tensor * attn_norm_enc   = nullptr;
     struct ggml_tensor * ssm_norm        = nullptr;
     struct ggml_tensor * ssm_dt_norm     = nullptr;
@@ -529,6 +533,11 @@ struct llama_layer {
 
     // openai-moe
     struct ggml_tensor * attn_sinks = nullptr;
+
+    // quark
+    struct ggml_tensor * attn_value_res_z      = nullptr;
+    struct ggml_tensor * attn_value_res_lambda = nullptr;
+    struct ggml_tensor * local_mix             = nullptr;
 
     // DeepSeek-V4
     struct ggml_tensor * attn_kv_norm = nullptr;
@@ -846,6 +855,8 @@ struct llama_model {
 
     llama_weight_scales w_scales;
 
+    mutable int64_t dsv41_rows_cut = 0; // DeepSeek-V4.1: rows the prompt prune stopped in the current decode call (logged by decode)
+
     // restricted MTP draft head: the rows of src for a token subset and their token ids (LLAMA_MTP_DRAFT_VOCAB=0: off)
     struct llama_draft_head {
         ggml_tensor * src = nullptr;
@@ -855,9 +866,16 @@ struct llama_model {
         // LLAMA_MTP_DRAFT_HEAD_VIEW: the subset as {first row, rows} ranges of src in d2t order; w is src itself and the draft
         // graph multiplies views of these rows instead of a copy (empty: the copy in w)
         std::vector<std::pair<int64_t, int64_t>> runs;
+        // LLAMA_MTP_DRAFT_HEAD_EXTRA=K (row views only): K rows of src for tokens outside the subset that requests use, and their
+        // ids (llama_draft_head_extra keeps which slot holds which token; free slots repeat the row of the first subset token)
+        ggml_tensor * extra_w   = nullptr;
+        ggml_tensor * extra_ids = nullptr;
+        int64_t       d2t_first = 0; // the first subset token: the id and row of every free extra slot
+        llama_draft_head_extra extra;
     };
     mutable llama_draft_head draft_head;
     mutable bool draft_head_done = false;
+    mutable uint32_t draft_head_n_ubatch = 0; // n_ubatch of the MTP context that made the head, see init_draft_head()
 
     // see llama_model_set_attn_rot
     bool attn_rot = true;
@@ -865,6 +883,9 @@ struct llama_model {
     // for classifier models
     std::vector<std::string> classifier_labels;
     std::vector<std::string> decision_labels;
+
+    // "<arch>.decision.calibration.<name>" -> raw, calibrated, raw, calibrated, ...
+    std::map<std::string, std::vector<float>> decision_calibration;
 
     // deepseek41 Engram: token id -> id of its normalized form, hashed into the n-grams
     std::vector<int32_t> engram_token_map;
@@ -882,6 +903,13 @@ struct llama_model {
     struct ggml_tensor * output_res_query = nullptr; // inkling2: query of the final attention-residual mix
     struct ggml_tensor * output_norm_b   = nullptr;
     struct ggml_tensor * output          = nullptr;
+
+    // an MTP-only file whose output.weight was not loaded because it reads the target's (LLAMA_NEMOCHONK_MTP_SHARE_OUTPUT=1):
+    // where that tensor is in the file, so the draft context can check it against the target's before it borrows it
+    std::string output_shared_path;
+    size_t      output_shared_offs  = 0;
+    size_t      output_shared_bytes = 0;
+    ggml_type   output_shared_type  = GGML_TYPE_COUNT;
     struct ggml_tensor * output_b        = nullptr;
     struct ggml_tensor * output_norm_enc = nullptr;
 
@@ -964,6 +992,7 @@ struct llama_model {
     struct ggml_tensor * d2t = nullptr;  // draft to target vocabulary mapping
 
     // dspark
+    struct ggml_tensor * fc_norm = nullptr;
     struct ggml_tensor * dspark_markov_w1   = nullptr;
     struct ggml_tensor * dspark_markov_w2   = nullptr;
     struct ggml_tensor * dspark_conf_proj   = nullptr;
@@ -1018,6 +1047,9 @@ struct llama_model {
 
     std::vector<llama_layer> layers;
 
+    // Trailing KV slots share the weights and device of these layers.
+    std::vector<uint32_t> layer_reuse;
+
     //Dense linear projections for SentenceTransformers models like embeddinggemma
     // For Sentence Transformers models structure see
     // https://sbert.net/docs/sentence_transformer/usage/custom_models.html#structure-of-sentence-transformer-models
@@ -1051,6 +1083,19 @@ struct llama_model {
     // which tensors can be prefetched - driven by TENSOR_READ_LAZY
     std::unordered_set<const ggml_tensor *> can_prefetch;
 
+    // LLAMA_LAZY_LOOKAHEAD, LLAMA_LAZY_READ_ONCE: background reads of the table in can_prefetch, null if off
+    std::unique_ptr<llama_row_lookahead> lookahead;
+
+    // the rows of the lazily read table that tokens[n_prev, n_tokens) select, empty if the model does not support the lookahead
+    virtual std::vector<int32_t> lookahead_rows(const llama_token * tokens, size_t n_tokens, size_t n_prev) const;
+
+    // llama_rows_ahead: floats per row id of per_layer_tok_embd, 0 if the model does not support it, and the row ids of tokens[n_prev, n_tokens)
+    virtual int64_t rows_ahead_width() const { return 0; }
+    virtual std::vector<int32_t> rows_ahead_ids(const llama_token * /*tokens*/, size_t /*n_tokens*/, size_t /*n_prev*/) const { return {}; }
+
+    // see llama_model_lazy_bytes
+    size_t lazy_bytes = 0;
+
     // statically allocated context for assigning
     struct llama_meta_device_get_split_state_userdata get_split_state_ud;
 
@@ -1079,6 +1124,9 @@ struct llama_model {
     bool no_host()  const;
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
+
+    // part of the host memory in memory_breakdown that is read on demand from the mapped file, whatever the load mode
+    size_t lazy_size() const;
 
     // total number of parameters in the model
     uint64_t n_elements() const;
@@ -1115,13 +1163,38 @@ struct llama_model {
 
     ggml_tensor * get_rope_factors(const llama_cparams & cparams, int il) const;
 
-    llama_memory_i * create_memory(const llama_memory_params & params, const llama_cparams & cparams) const;
+    // the memory of a context, nullptr when the model keeps nothing between batches
+    // the default is a recurrent, hybrid or attention memory, with the layers from get_memory_layers()
+    virtual llama_memory_i * create_memory(const llama_memory_params & params, const llama_cparams & cparams) const;
+
+    // the layers kept by each part of the default memory
+    struct memory_layers {
+        llama_memory_i::layer_filter_cb attn;  // attention KV cache
+        llama_memory_i::layer_filter_cb recr;  // recurrent state of hybrid models
+        llama_memory_i::layer_filter_cb idx;   // indexer key cache of hybrid models, with use_idx
+        llama_memory_i::layer_reuse_cb  reuse; // layers that read the KV cache of another layer
+        llama_memory_i::layer_share_cb  share; // layers that read the KV cache of cparams.ctx_other
+
+        bool use_idx = false; // hybrid models: llama_memory_hybrid_idx, also when idx is null
+    };
+
+    virtual memory_layers get_memory_layers(const llama_memory_params & params, const llama_cparams & cparams) const;
 
     // graph size budget: max graph nodes per model tensor
     virtual uint32_t graph_nodes_per_tensor() const { return 8; }
 
     // apply Hadamard transform to the lightning indexer keys
     virtual bool lid_k_hdmd() const { return false; }
+
+
+    // llama_supports_batch_cuts(): one decode with forced ubatch cuts gives the graphs, outputs and memory state at each cut of
+    // separate calls that end at the cuts. An architecture whose graph reads where the call ends (rows pruned by the call's
+    // output position before the last layer, state written per call instead of per ubatch) returns false.
+    virtual bool batch_cuts_exact(const llama_cparams & cparams) const { (void) cparams; return true; }
+
+    // the graph depends on where the call ends, but it also reads llama_batch_allocr::state_reads (llama_set_batch_cuts fills
+    // them with the cuts) as call ends, so the cuts are exact as well: llama_supports_batch_cuts() is true
+    virtual bool batch_cuts_state_reads() const { return false; }
 
     // the layer whose weights layer il uses (looped layers share the weights of their first visit)
     virtual int32_t layer_weights(int32_t il) const { return il; }
@@ -1142,7 +1215,10 @@ struct llama_model {
     void init_draft_head(ggml_tensor * src) const;
     bool init_draft_head_view(ggml_tensor * src, int32_t n_max, ggml_backend_buffer_type_t buft, ggml_backend_dev_t dev) const;
     int32_t draft_head_n_outside(const llama_token * tokens, int32_t n_tokens) const;
+    int32_t draft_head_add(const llama_token * tokens, int32_t n_tokens) const;
+    int32_t draft_head_n_extra() const;
     std::map<ggml_backend_buffer_type_t, size_t> draft_head_memory() const;
+    const llama_draft_head * get_draft_head(const ggml_tensor * w, uint32_t n_ubatch) const;
 
     // model must define these
     virtual void load_arch_hparams(llama_model_loader & ml) = 0;
@@ -1153,6 +1229,12 @@ struct llama_model {
     virtual void post_arch_tensors(llama_model_loader &) {}
 
 protected:
+    // attention KV cache of the default memory, with SWA when the model uses it
+    llama_memory_i * create_memory_attn(const llama_memory_params & params, const llama_cparams & cparams, const memory_layers & layers) const;
+
+    // attention and recurrent layers of the trunk of a hybrid model, without the NextN block
+    memory_layers get_memory_layers_trunk() const;
+
     llama_model_params params;
 
     struct impl;
