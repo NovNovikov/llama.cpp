@@ -1,10 +1,18 @@
-#include "common.cuh"
+#include "common-context.cuh"
+#include "common-launch.cuh"
+#include "common-reduce.cuh"
+#include "common-math.cuh"
 #include "fattn-common.cuh"
+#include "fattn-vec-quant.cuh"
 
 static int ggml_cuda_fattn_vec_get_nthreads_host(const int cc) {
     return 128;
     GGML_UNUSED(cc);
 }
+
+// read for the K/V rows of a padded row list (row < 0): zeros, so a masked padding cell adds nothing
+template<int D>
+static __device__ __constant__ __align__(16) char ggml_cuda_fattn_vec_zero_row[D*sizeof(half)] = {};
 
 static constexpr __device__ int ggml_cuda_fattn_vec_get_nthreads_device() {
     return 128;
@@ -16,8 +24,8 @@ static constexpr __device__ int ggml_cuda_fattn_vec_get_nthreads_device() {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wpass-failed"
 #endif // __clang__
-// ncols1: Q columns per block, ncols2: Q heads per block that share one K/V head.
-template<int D, int ncols1, int ncols2, ggml_type type_K, ggml_type type_V, bool use_logit_softcap, bool bias_indexed, bool use_kv_rows> // D == head size
+// ncols1: Q columns per block, ncols2: Q heads per block that share one K/V head, skip_masked: see fattn-skip.h
+template<int D, int ncols1, int ncols2, ggml_type type_K, ggml_type type_V, bool use_logit_softcap, bool bias_indexed, bool use_kv_rows, bool skip_masked = false> // D == head size
 __launch_bounds__(ggml_cuda_fattn_vec_get_nthreads_device(), 1)
 static __global__ void flash_attn_ext_vec(
         const float2 * Q_ptr,
@@ -324,6 +332,13 @@ static __global__ void flash_attn_ext_vec(
                 continue;
             }
         }
+#else
+        // the 32 cells of a warp
+        if constexpr (skip_masked) {
+            if (!warp_reduce_any(((const uint16_t *) maskh)[tid] != 0xfc00)) {
+                continue;
+            }
+        }
 #endif
 
         float KQ_max_new[ncols];
@@ -335,7 +350,13 @@ static __global__ void flash_attn_ext_vec(
 #pragma unroll
         for (int i_KQ_0 = 0; i_KQ_0 < nthreads_KQ; ++i_KQ_0) {
             const int i_KQ = threadIdx.y*WARP_SIZE + (nthreads_KQ == WARP_SIZE ? 0 : (threadIdx.x & ~(nthreads_KQ-1))) + i_KQ_0;
-            const char * K_row = use_kv_rows ? K + int64_t(max(rows[k_VKQ_0 + i_KQ], 0))*s11 : K + i_KQ*s11;
+            const char * K_row;
+            if constexpr (use_kv_rows) {
+                const int32_t row = rows[k_VKQ_0 + i_KQ];
+                K_row = row < 0 ? ggml_cuda_fattn_vec_zero_row<D> : K + int64_t(row)*s11;
+            } else {
+                K_row = K + i_KQ*s11;
+            }
 
 #pragma unroll
             for (int j = 0; j < ncols; ++j) {
@@ -399,7 +420,13 @@ static __global__ void flash_attn_ext_vec(
 #pragma unroll
         for (int k0 = 0; k0 < WARP_SIZE; k0 += V_cols_per_iter) {
             const int k = threadIdx.y*WARP_SIZE + k0 + (nthreads_V == WARP_SIZE ? 0 : threadIdx.x / nthreads_V);
-            const char * V_row = V + (use_kv_rows ? int64_t(max(rows[k_VKQ_0 + k], 0))*s21 : k*s21);
+            const char * V_row;
+            if constexpr (use_kv_rows) {
+                const int32_t row = rows[k_VKQ_0 + k];
+                V_row = row < 0 ? ggml_cuda_fattn_vec_zero_row<D> : V + int64_t(row)*s21;
+            } else {
+                V_row = V + k*s21;
+            }
 
 #ifdef V_DOT2_F32_F16_AVAILABLE
             half2 KQ_k[ncols];
@@ -631,6 +658,17 @@ void ggml_cuda_flash_attn_ext_vec_case_impl(ggml_backend_cuda_context & ctx, ggm
     const bool need_f16_K = type_K == GGML_TYPE_F16;
     const bool need_f16_V = type_V == GGML_TYPE_F16;
     constexpr size_t nbytes_shared = 0;
+#ifdef GGML_USE_HIP
+    // the kernels without a bias already skip the masked cells
+    if constexpr (fattn_skip_compiled_vec(D, ncols1, ncols2, use_logit_softcap) && ggml_cuda_fattn_skip_types(type_K, type_V)) {
+        if (ggml_flash_attn_ext_bias_is_indexed(dst) && !dst->src[5] && ggml_cuda_fattn_skip_masked(dst, D)) {
+            const fattn_kernel_t kernel_blocks = fattn_kernel;
+            fattn_kernel = ggml_hip_fattn_vec_skip_kernel<type_K>();
+            launch_fattn<D, ncols1, ncols2, char, char>(ctx, dst, fattn_kernel, nwarps, nbytes_shared, D, need_f16_K, need_f16_V, false, false, WARP_SIZE, false, 0, kernel_blocks);
+            return;
+        }
+    }
+#endif // GGML_USE_HIP
     launch_fattn<D, ncols1, ncols2, char, char>(ctx, dst, fattn_kernel, nwarps, nbytes_shared, D, need_f16_K, need_f16_V, false, false);
 }
 

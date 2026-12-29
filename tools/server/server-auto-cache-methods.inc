@@ -80,6 +80,12 @@
     bool auto_writer_busy = false;
     bool auto_writer_stop = false;
 
+    static bool auto_has_active_alora(const std::vector<common_adapter_lora_info> & loras) {
+        return std::any_of(loras.begin(), loras.end(), [](const common_adapter_lora_info & lora) {
+            return lora.scale != 0 && lora.ptr && llama_adapter_get_alora_n_invocation_tokens(lora.ptr) != 0;
+        });
+    }
+
     // The ONE gate for the entire auto disk cache. When false, NO hook below does
     // any work (no scan, no hash, no alloc). This is invariant 1 — the first
     // statement of every auto_* hook is `if (!auto_cache_enabled()) return;`.
@@ -336,6 +342,24 @@
     // Compute the live model fingerprint once at load (invariant 3). Pure-CPU; only called from
     // an auto_cache_enabled() branch so it costs nothing when OFF.
     // See README "Automatic disk prompt cache" for which flags invalidate the cache.
+    static uint64_t auto_mmproj_runtime_hash(const mtmd_context_params & mp, const common_params & params) {
+        uint32_t fps_bits = 0;
+        static_assert(sizeof(fps_bits) == sizeof(params.video_fps), "video_fps layout changed");
+        std::memcpy(&fps_bits, &params.video_fps, sizeof(fps_bits));
+        uint64_t h = auto_hash_mix64(UINT64_C(0x4d4d52554e54494d), fps_bits);
+        h = auto_hash_mix64(h, (uint64_t) params.video_timestamp_interval_ms);
+        h = auto_hash_mix64(h, (uint64_t) mp.image_min_tokens);
+        h = auto_hash_mix64(h, (uint64_t) mp.image_max_tokens);
+        h = auto_hash_mix64(h, (uint64_t) mp.flash_attn_type);
+        h = auto_hash_mix64(h, mp.use_gpu);
+        if (mp.device) {
+            for (const char * name = ggml_backend_dev_name(mp.device); name && *name; ++name) {
+                h = auto_hash_mix64(h, (unsigned char) *name);
+            }
+        }
+        return h;
+    }
+
     model_fp auto_compute_fingerprint() const {
         model_fp fp;
         // Model identity string (arch + params + quant), hardened with model-file identity,
@@ -352,6 +376,7 @@
         h = auto_hash_mix(h, (int32_t) (np & 0xFFFFFFFFu)); h = auto_hash_mix(h, (int32_t) (np >> 32));
         h = auto_hash_mix64(h, fp_model_files);
         h = auto_hash_mix64(h, fp_mmproj);
+        if (mctx) { h = auto_hash_mix64(h, fp_mmproj_runtime); }
         h = auto_hash_mix64(h, auto_control_vector_hash(
                 params_base.control_vectors,
                 params_base.control_vector_layer_start,
@@ -1155,7 +1180,9 @@
         // The fingerprint captures the GLOBAL LoRA set; refuse to persist a snapshot taken under a
         // per-request adapter override that differs from it (invariant 3). (Conservative: a future version
         // could fold the slot's adapters into the snapshot fingerprint instead.)
-        if (!are_lora_equal(slot.lora, params_base.lora_adapters)) {
+        if (auto_has_active_alora(slot.lora) || auto_has_active_alora(slot.prompt.lora) ||
+                !are_lora_equal(slot.lora, params_base.lora_adapters) ||
+                !are_lora_equal(slot.prompt.lora, params_base.lora_adapters)) {
             return false;
         }
         const bool has_media = slot.prompt.tokens.has_media();

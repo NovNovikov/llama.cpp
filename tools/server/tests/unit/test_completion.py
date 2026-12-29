@@ -7,7 +7,11 @@ import random
 from openai import OpenAI
 from utils import *
 
+pytestmark = pytest.mark.reuse_server
+
 server = ServerPreset.tinyllama2()
+
+MODEL_DRAFT_FILE_URL = "https://huggingface.co/ggml-org-dev/stories260K/resolve/main/stories260K.gguf"
 
 JSON_MULTIMODAL_KEY = "multimodal_data"
 JSON_PROMPT_STRING_KEY = "prompt_string"
@@ -21,6 +25,7 @@ def create_server():
     ("I believe the meaning of life is", 8, "(going|bed)+", 18, 8, False, False),
     ("Write a joke about AI from a very long prompt which will not be truncated", 64, "(princesses|everyone|kids|Anna|forest)+", 46, 64, False, True),
 ])
+@pytest.mark.fresh_server
 def test_completion(prompt: str, n_predict: int, re_content: str, n_prompt: int, n_predicted: int, truncated: bool, return_tokens: bool):
     global server
     server.start()
@@ -46,6 +51,7 @@ def test_completion(prompt: str, n_predict: int, re_content: str, n_prompt: int,
     ("I believe the meaning of life is", 8, "(going|bed)+", 18, 8, False),
     ("Write a joke about AI from a very long prompt which will not be truncated", 64, "(princesses|everyone|kids|Anna|forest)+", 46, 64, False),
 ])
+@pytest.mark.fresh_server
 def test_completion_stream(prompt: str, n_predict: int, re_content: str, n_prompt: int, n_predicted: int, truncated: bool):
     global server
     server.start()
@@ -76,6 +82,69 @@ def test_completion_stream(prompt: str, n_predict: int, re_content: str, n_promp
             content += data["content"]
 
 
+def test_completion_prompt_only():
+    server.start()
+    req = {"prompt": "Once upon a time", "cache_prompt": True, "return_tokens": True, "temperature": 0}
+    native = server.make_request("POST", "/completion", data={**req, "n_predict": 0})
+    assert native.status_code == 200
+    assert native.body["tokens_evaluated"] > 0
+    assert native.body["tokens_cached"] == native.body["tokens_evaluated"]
+    assert native.body["tokens_predicted"] == 0
+    assert native.body["tokens"] == [] and native.body["content"] == ""
+    assert native.body["stop_type"] == "limit"
+
+    for stream in (False, True):
+        body = {**req, "max_tokens": 0, "stream": stream}
+        if stream:
+            chunks = list(server.make_stream_request("POST", "/v1/completions", data=body))
+        else:
+            res = server.make_request("POST", "/v1/completions", data=body)
+            assert res.status_code == 200
+            chunks = [res.body]
+        assert len(chunks) == 1
+        assert chunks[0]["choices"][0]["text"] == ""
+        assert chunks[0]["choices"][0]["finish_reason"] == "length"
+        usage = chunks[0]["usage"]
+        assert usage["completion_tokens"] == 0
+        assert usage["total_tokens"] == usage["prompt_tokens"] > 0
+
+    one = server.make_request("POST", "/completion", data={**req, "n_predict": 1})
+    assert one.status_code == 200
+    assert one.body["tokens_predicted"] == 1
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("draft", [False, True])
+def test_completion_token_pieces(stream: bool, draft: bool):
+    # an emoji takes several tokens of this vocabulary: each of them has its own row, and its own ID in a stream
+    global server
+    if draft:
+        os.makedirs("./tmp", exist_ok=True)
+        server.model_draft = download_file(MODEL_DRAFT_FILE_URL)
+        server.spec_type = "draft-simple"
+        server.spec_draft_n_min = 1
+        server.spec_draft_n_max = 4
+    server.start()
+    text = "\U0001f600\u4f60a\U0001f680"
+    req = {"prompt": "Once upon a time", "grammar": f'root ::= "{text}"', "n_predict": 64, "temperature": 0.0, "n_probs": 2, "return_tokens": True}
+    if stream:
+        chunks = list(server.make_stream_request("POST", "/completion", data={**req, "stream": True}))
+        n_tokens = chunks[-1]["tokens_predicted"]
+        rows = [r for c in chunks[:-1] for r in c.get("completion_probabilities", [])]
+        ids = [t for c in chunks[:-1] for t in c["tokens"]]
+        content = "".join(c["content"] for c in chunks)
+    else:
+        res = server.make_request("POST", "/completion", data=req)
+        assert res.status_code == 200
+        n_tokens, rows, ids, content = res.body["tokens_predicted"], res.body["completion_probabilities"], res.body["tokens"], res.body["content"]
+    assert content == text
+    n_end = n_tokens - len(ids)
+    assert n_end in (0, 1)  # the end of the reply has no text
+    assert len(rows) in (len(ids), n_tokens)
+    assert bytes(b for r in rows for b in r["bytes"]).decode() == text
+    assert len(ids) >= 8
+
+
 def test_completion_stream_vs_non_stream():
     global server
     server.start()
@@ -92,6 +161,40 @@ def test_completion_stream_vs_non_stream():
     for data in res_stream:
         content_stream += data["content"]
     assert content_stream == res_non_stream.body["content"]
+
+
+def test_completion_indent_before_stream():
+    server.start()
+    req = {
+        "prompt": "Book", "temperature": 0.0, "n_predict": 64, "n_indent": 2,
+        "grammar": r'root ::= "Hello\nSuddenly\nSure"',
+    }
+    ref = server.make_request("POST", "/completion", data=req)
+    assert ref.status_code == 200
+    assert ref.body["content"] == "Hello\n"
+    assert ref.body["stop_type"] == "limit"
+    # A token cap on the first rejected piece must trim the same text.
+    for cap in (64, ref.body["tokens_predicted"]):
+        chunks = list(server.make_stream_request("POST", "/completion", data={
+            **req, "n_predict": cap, "stream": True,
+        }))
+        assert "".join(c["content"] for c in chunks) == "Hello\n"
+        assert chunks[-1]["stop_type"] == "limit"
+
+
+def test_stream_partial_stop_at_limit():
+    server.start()
+    req = {"prompt": "I believe the meaning of life is", "temperature": 0.0, "n_predict": 8, "cache_prompt": False}
+    ref = server.make_request("POST", "/completion", data=req)
+    assert ref.status_code == 200
+    text = ref.body["content"]
+    assert text and ref.body["stop_type"] == "limit"
+    for stop, expected, reason in [(text + "!", text, "limit"), (text, "", "word")]:
+        chunks = list(server.make_stream_request("POST", "/completion", data={
+            **req, "stream": True, "stop": [stop],
+        }))
+        assert "".join(c["content"] for c in chunks) == expected
+        assert chunks[-1]["stop_type"] == reason
 
 
 def test_completion_connection_reuse():
@@ -132,6 +235,7 @@ def test_completion_empty_reverse_prompt():
     assert match_regex("(going|bed)+", res.body["content"])
 
 
+@pytest.mark.fresh_server
 def test_completion_with_openai_library():
     global server
     server.start()
@@ -147,6 +251,7 @@ def test_completion_with_openai_library():
     assert match_regex("(going|bed)+", res.choices[0].text)
 
 
+@pytest.mark.fresh_server
 def test_completion_stream_with_openai_library():
     global server
     server.start()
@@ -388,6 +493,7 @@ def test_completion_with_tokens_input():
     (4, 2), # some slots must be idle
     (4, 6),
 ])
+@pytest.mark.fresh_server
 def test_completion_parallel_slots(n_slots: int, n_requests: int):
     global server
     server.n_slots = n_slots
@@ -443,6 +549,7 @@ def test_completion_parallel_slots(n_slots: int, n_requests: int):
         (256, 4, [90, 90, 40, 75], [True,  True,  True,  True]),
     ],
 )
+@pytest.mark.fresh_server
 def test_completion_unified(n_ctx, n_slots, n_predict_vals, expected_success):
     global server
     server.n_slots = n_slots
@@ -670,6 +777,20 @@ def test_logit_bias(tokenize, openai_style):
     assert all(output_text.find(" " + tok + " ") == -1 for tok in exclude)
 
 
+@pytest.mark.parametrize("as_object", [True, False])
+def test_logit_bias_checks_ids_before_narrowing(as_object):
+    server.start()
+    # The two invalid IDs would both narrow to token 5. Keep the valid
+    # entry to distinguish dropping an ID from dropping the whole request.
+    pairs = [[5 + (1 << 32), 100], [5 - (1 << 32), -50], [7, 1.5]]
+    bias = {str(token): value for token, value in pairs} if as_object else pairs
+    res = server.make_request("POST", "/completion", data={
+        "prompt": "Once upon a time", "n_predict": 1, "logit_bias": bias,
+    })
+    assert res.status_code == 200
+    assert res.body["generation_settings"]["logit_bias"] == [{"token": 7, "bias": 1.5}]
+
+
 def test_penalize_prompt():
     global server
     server.start()
@@ -698,6 +819,7 @@ def test_penalize_prompt():
     assert len(tokens) == 32 and len(set(tokens)) == len(tokens)
 
 
+@pytest.mark.fresh_server
 def test_cancel_request():
     global server
     server.n_ctx = 4096
@@ -764,6 +886,7 @@ def test_completion_prompt_cache():
 
 
 # a slot that switched to an unrelated prompt must not restore a context checkpoint of the previous one
+@pytest.mark.fresh_server
 def test_completion_checkpoint_after_unrelated_prompt():
     global server
     server = ServerPreset.tinygemma3()
@@ -801,8 +924,12 @@ def test_completion_checkpoint_after_unrelated_prompt():
 
 
 # a restored context checkpoint must be kept for the next request that shares the same prefix
-def test_completion_checkpoint_kept_after_restore():
+@pytest.mark.fresh_server
+@pytest.mark.parametrize("live", [False, True])
+def test_completion_checkpoint_kept_after_restore(live, monkeypatch):
     global server
+    # the prompts are shorter than the window: by default the live state holds the whole prefix and no checkpoint is needed
+    monkeypatch.setenv("LLAMA_SERVER_SWA_LIVE_REUSE", "1" if live else "0")
     server = ServerPreset.tinygemma3()
     server.n_slots = 1
     server.n_batch = 16
@@ -838,10 +965,11 @@ def test_completion_checkpoint_kept_after_restore():
     # suffixes longer than n_ubatch + 4: no new checkpoint within the prefix, only the restored one can be reused
     for suffix in suffixes[1:]:
         assert len(suffix) > server.n_ubatch + 4
-        assert cache_n(prefix + suffix) == len(prefix) - 1
+        assert cache_n(prefix + suffix) == (len(prefix) if live else len(prefix) - 1)
 
 
 # hybrid model with SWA: a checkpoint or a state right before the new tokens must be reused, even if it is less than n_swa tokens away
+@pytest.mark.fresh_server
 def test_completion_checkpoint_hybrid_swa():
     global server
     server = ServerPreset.tinylfm3omni()
@@ -925,6 +1053,7 @@ def completion_cached(prompt: str, id_slot: int | None = None):
     return res.body["timings"]["prompt_n"], res.body["timings"]["cache_n"]
 
 
+@pytest.mark.fresh_server
 def test_prompt_cache_used_when_slot_pinned_by_id_is_empty():
     global server
     prompt_cache_server()
@@ -941,6 +1070,7 @@ def test_prompt_cache_used_when_slot_pinned_by_id_is_empty():
     assert n_pinned < n_cold
 
 
+@pytest.mark.fresh_server
 def test_prompt_cache_used_when_slot_holds_a_shorter_prefix():
     global server
     prompt_cache_server()

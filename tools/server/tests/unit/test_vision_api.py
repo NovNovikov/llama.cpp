@@ -3,6 +3,8 @@ from utils import *
 import base64
 import requests
 
+pytestmark = pytest.mark.reuse_server
+
 server: ServerProcess
 
 def get_img_url(id: str) -> str:
@@ -100,6 +102,31 @@ def test_vision_chat_completion(prompt, image_url, success, re_content):
         assert match_regex(re_content, choice["message"]["content"])
     else:
         assert res.status_code != 200
+
+
+@pytest.mark.parametrize("chat_input_special", [True, False])
+def test_vision_chat_completion_input_special(chat_input_special):
+    global server
+    server.jinja = True
+    server.chat_input_special = chat_input_special
+    server.start()
+    res = server.make_request("POST", "/chat/completions", data={
+        "temperature": 0.0,
+        "top_k": 1,
+        "messages": [
+            {"role": "user", "content": [
+                {"type": "text", "text": "What is this:\n"},
+                {"type": "image_url", "image_url": {
+                    "url": get_img_url("IMG_URL_0"),
+                }},
+            ]},
+        ],
+    })
+    assert res.status_code == 200
+    choice = res.body["choices"][0]
+    assert match_regex("(cat)+", choice["message"]["content"])
+    # the prompt has no special tokens in user input, both paths must give the same tokens
+    assert res.body["usage"]["prompt_tokens"] == 272
 
 
 def test_vision_chat_completion_token_count():
@@ -252,6 +279,26 @@ def test_vision_embeddings_oai_content():
     # same prompt and image in both formats
     assert data[0]["embedding"] == data[1]["embedding"]
     assert data[0]["embedding"] != data[2]["embedding"]
+
+
+@pytest.mark.parametrize("spec_type", ["ngram-mod", "ngram-simple"])
+def test_vision_embeddings_non_causal_spec_no_draft_model(spec_type: str):
+    # non-causal attention puts the image embeddings in the server batch next to the text tokens
+    # speculative decoding without a draft model must not crash on that batch
+    global server
+    server.server_embeddings = True
+    server.pooling = 'mean'
+    server.override_kv = 'gemma3.attention.causal=bool:false'
+    server.spec_type = spec_type
+    server.start()
+    res = server.make_request("POST", "/v1/embeddings", data={
+        "input": {"content": [
+            {"type": "text", "text": "What is this: "},
+            {"type": "image_url", "image_url": {"url": get_img_url("IMG_BASE64_URI_0")}},
+        ]},
+    })
+    assert res.status_code == 200, res.body
+    assert len(res.body["data"][0]["embedding"]) > 0
 
 
 @pytest.mark.parametrize("allow_private", [False, True])

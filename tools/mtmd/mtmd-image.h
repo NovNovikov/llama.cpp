@@ -177,6 +177,7 @@ struct mtmd_image_preprocessor_qwen3vl : mtmd_image_preprocessor_dyn_size {
     // the video helper sizes the frames (get_video_frame_size), they are only snapped to the grid
     mtmd_image_preproc_out preprocess_video_frame(const mtmd_image_u8 & img) const override;
     bool get_video_frame_size(int n_frames, int width, int height, mtmd_image_size & out) const override;
+    int get_video_max_frames() const override;
 
     mtmd_image_preproc_out resize_to(const mtmd_image_u8 & img, const mtmd_image_size & size) const;
     // with temporal_factor > 1 it is the Qwen3-VL video variant over n_frames
@@ -185,8 +186,10 @@ struct mtmd_image_preprocessor_qwen3vl : mtmd_image_preprocessor_dyn_size {
 };
 
 // LFM3-VL, same as qwen3vl but images are sized exactly as the transformers Qwen2-VL smart_resize
+// an image above image_input_max_pixels is first downscaled to it, as Pillow does (d1 media.py cap_pixels)
 struct mtmd_image_preprocessor_lfm3vl : mtmd_image_preprocessor_qwen3vl {
     using mtmd_image_preprocessor_qwen3vl::mtmd_image_preprocessor_qwen3vl;
+    mtmd_image_preproc_out preprocess(const mtmd_image_u8 & img) const override;
     mtmd_image_size target_size(const mtmd_image_size & original_size) const override;
 };
 

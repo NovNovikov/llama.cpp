@@ -7,6 +7,7 @@
 #include "llama-batch.h"
 #include "llama-hparams.h"
 #include "llama-adapter.h"
+#include "llama-ext.h"
 
 #include <cstdint>
 #include <cstdlib>
@@ -57,7 +58,9 @@ enum llm_fused_op {
     LLM_FUSED_OP_DSV4_HC_COMB,
     LLM_FUSED_OP_DSV4_HC_POST,
     LLM_FUSED_OP_TOP_K_MASK,
+    LLM_FUSED_OP_QSA_BIT_MASK,
     LLM_FUSED_OP_CONV_2D_DW,
+    LLM_FUSED_OP_OUT_PROD,
 };
 
 enum llm_ffn_op_type : int {
@@ -139,6 +142,8 @@ using llm_graph_input_ptr = std::unique_ptr<llm_graph_input_i>;
 bool llm_graph_host_rows_supported(const ggml_tensor * tab);
 void llm_graph_host_get_rows(const ggml_tensor * tab, const int32_t * ids, int64_t n_ids, float * dst);
 
+struct llama_rows_ahead;
+
 class llm_graph_input_embd : public llm_graph_input_i {
 public:
     llm_graph_input_embd(int64_t n_embd) : n_embd(n_embd) {}
@@ -159,6 +164,10 @@ public:
     // host-gather mode: token rows are dequantized into `embd` in set_input (no CPU split before the first device)
     const ggml_tensor * tok_host = nullptr;
     std::vector<float>  tok_rows;
+
+    // LLAMA_ROWS_AHEAD: the token rows themselves are the input, see llama_rows_ahead
+    llama_rows_ahead * ahead      = nullptr;
+    void *             ahead_slot = nullptr;
 
     float scale_tok = 1.0f;
 
@@ -295,11 +304,19 @@ public:
     const int64_t n_expert;
 };
 
-// max number of spans pooled in one ubatch
-#define LLAMA_MAX_POOL_SPANS 64
+// max number of spans (questions and options) read by a decision head in one ubatch
+// the head is sized for this many spans, its compute buffer grows with n_tokens * n_spans
+#define LLAMA_MAX_DECISION_SPANS 1024
 
 // true if the context pools spans instead of sequences
 bool llm_graph_pools_spans(const llama_cparams & cparams);
+
+// max spans accepted in one ubatch, one of the limits above
+uint32_t llm_graph_n_spans_max(const llama_cparams & cparams);
+
+// number of spans a graph for a ubatch of n_tokens is sized for
+// at most n_tokens, since a span has 1 token or more
+uint32_t llm_graph_n_spans(const llama_cparams & cparams, uint32_t n_tokens);
 
 // number of pooled rows, fixed when pooling spans to avoid a realloc
 int64_t llm_graph_n_pooled(const llama_cparams & cparams, const llama_ubatch & ubatch);
@@ -352,7 +369,7 @@ public:
     bool          has_rep  = false;
     int64_t       n_conv   = 0;       // conv window columns, the widest conv of the model
     int64_t       n_pend   = 0;       // pending slots per seq
-    int64_t       n_upd    = 1;       // gdn updates per token
+    int64_t       n_rep_stride = 1;
     ggml_tensor * rep_n    = nullptr; // I32 [n_seqs], kept pending tokens
     ggml_tensor * rep_cols = nullptr; // I32 [n_conv, n_seqs], conv history columns of the window after the kept tokens
 
@@ -395,7 +412,8 @@ public:
 struct llm_attn_mask {
     ggml_tensor * raw  = nullptr;
     ggml_tensor * rows = nullptr; // I32 [n_kv_rows, n_slices]
-    uint32_t      n_kv = 0;
+    uint32_t      n_kv  = 0;
+    uint32_t      kv_lo = 0; // the cell of the first column, see llama_kv_cache::get_kv_range
 
     // fill every token of a sequence with the mask row of its first token (dspark draft blocks)
     bool block_uniform = false;
@@ -403,6 +421,9 @@ struct llm_attn_mask {
     // compact 1D I32 position causal mask eligibility (opt-in LLAMA_FA_POS_MASK=1)
     bool allow_pos_mask        = false;
     bool pos_mask_force_causal = false;
+
+    // I32 position mask over the kv_rows slices (opt-in LLAMA_FA_POS_MASK_ROWS=1)
+    bool allow_pos_mask_rows   = false;
 };
 
 class llm_graph_input_attn_no_cache : public llm_graph_input_i {
@@ -882,6 +903,12 @@ public:
     int banded_pos = 0;
     // the graph may take the causal attention without a mask (one sequence, causal, CUDA or CPU layers)
     bool banded_causal_ok = false;
+    // the causal attention without a mask over a unified cache of several sequences: the full-attention cache always
+    // takes the positions, self_k_pos[0] is I32 [n_kv, n_seq_max], the key of each cell for each sequence (its
+    // position, -1 for an empty cell or a cell of another sequence), and self_q_seq I32 [n_batch] the sequence of each
+    // query, the row of its keys
+    bool          banded_causal_seqs = false;
+    ggml_tensor * self_q_seq         = nullptr;
 
     // cells of the banded attention of one cache for this memory context and ubatch, and whether it takes the positions
     uint32_t get_n_kv_banded(const llama_kv_cache_context * kv, const llama_ubatch & ubatch, bool & use_pos) const;
@@ -949,6 +976,7 @@ struct llm_graph_params {
     ggml_tensor * h_nextn_dev   = nullptr; // own h_nextn device buffer (write)
     ggml_tensor * h_nextn_src   = nullptr; // ctx_state_src's h_nextn device buffer (read)
     const llama_weight_scales * w_scales = nullptr;
+    struct llama_rows_ahead * rows_ahead = nullptr;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
 
@@ -986,8 +1014,8 @@ struct llm_graph_params {
             ubatch.is_mixed()   == other.ubatch.is_mixed() &&
             (
                 (!ubatch.token && !other.ubatch.token) ||
-                (!ubatch.embd  && !other.ubatch.embd)  ||
-                (ubatch.token && other.ubatch.token && ubatch.embd && other.ubatch.embd)
+                (!ubatch.has_embd() && !other.ubatch.has_embd()) ||
+                (ubatch.token && other.ubatch.token && ubatch.has_embd() && other.ubatch.has_embd())
             ) &&
             (!ubatch.embd_state == !other.ubatch.embd_state) &&
             (!ubatch.embd_row   == !other.ubatch.embd_row);
@@ -1016,6 +1044,11 @@ struct llm_graph_params {
 
         // the device top-k of the logits is in the graph or not (llama_set_logits_topk, per ubatch)
         if (cparams.logits_topk != other.cparams.logits_topk) {
+            return false;
+        }
+
+        // LLAMA_LOGITS_BSUM: the block sums are in the graph or not (logits_bsum_for, per ubatch)
+        if (cparams.logits_bsum != other.cparams.logits_bsum) {
             return false;
         }
 
@@ -1127,6 +1160,8 @@ public:
     ggml_tensor * t_logits_topk_ids  = nullptr; // I32 [k, n_outputs],    see llama_set_logits_topk()
     ggml_tensor * t_logits_topk_vals = nullptr; // F32 [1, k, n_outputs]
     ggml_tensor * t_logits_rowsum    = nullptr; // F32 [1, n_outputs], not finite when the row holds a NaN or an inf
+    ggml_tensor * t_logits_bmax      = nullptr; // F32 [1, n_outputs],              LLAMA_LOGITS_BSUM: the row max
+    ggml_tensor * t_logits_bsum      = nullptr; // F32 [1, ceil(n_vocab/64)*n_outputs], sums of exp(logit - max) per 64
 
     std::vector<ggml_tensor *> t_layer_inp;
 
@@ -1224,6 +1259,9 @@ struct llm_graph_context {
     const enum llama_pooling_type pooling_type;
     const enum llama_rope_type    rope_type;
 
+    // Keep Q and MHA in graph order, leaving their execution to downstream consumers.
+    bool defer_attn_compute = false;
+
     ggml_backend_sched_t sched;
 
     ggml_backend_t backend_cpu; // TODO: needed by build_attn_mha, figure out a way to remove?
@@ -1233,6 +1271,7 @@ struct llm_graph_context {
     const llama_memory_context_i * mctx;
     const llama_cross            * cross;
     const llama_moe_cache        * moe_cache;
+    llama_rows_ahead             * rows_ahead;
     // optional, called once by the next build_moe_ffn right after the MoE cache lookup is built, then cleared:
     // lets a model build independent work (e.g. the token mixer) between the cache fills and their first consumer
     mutable std::function<void()> moe_after_lookup;
@@ -1299,6 +1338,16 @@ struct llm_graph_context {
               ggml_tensor * d2t,
               const std::vector<std::pair<int64_t, int64_t>> & runs) const;
 
+    // build_draft_head_view with the LLAMA_MTP_DRAFT_HEAD_EXTRA rows (extra_w, their ids in extra_ids) scattered before the subset
+    ggml_tensor * build_draft_head_view_extra(
+              ggml_tensor * w,
+              ggml_tensor * cur,
+              ggml_tensor * w_s,
+              ggml_tensor * d2t,
+              const std::vector<std::pair<int64_t, int64_t>> & runs,
+              ggml_tensor * extra_w,
+              ggml_tensor * extra_ids) const;
+
     // do mat_mul, while optionally apply lora and the weight scale
     ggml_tensor * build_lora_mm(
               ggml_tensor * w,
@@ -1306,13 +1355,17 @@ struct llm_graph_context {
             enum ggml_prec   prec = GGML_PREC_UNDEFINED) const;
 
     // do mat_mul_id, while optionally apply lora and the weight scale
-    // if slots is set, the experts are selected by slots instead of ids, from the MoE cache if cached (see llama_moe_cache::build_lookup)
+    // if slots is set, the experts are selected by slots instead of ids, from the MoE cache of layer il if cached (see llama_moe_cache::build_lookup)
     ggml_tensor * build_lora_mm_id(
               ggml_tensor * w,   // ggml_tensor * as
               ggml_tensor * cur, // ggml_tensor * b
               ggml_tensor * ids,
               ggml_tensor * slots  = nullptr,
-                     bool   cached = true) const;
+                     bool   cached = true,
+                      int   il     = -1) const;
+
+    // set the precisions of a MUL_MAT_ID with the experts w
+    void set_prec_mm_id(ggml_tensor * res, const ggml_tensor * w) const;
 
     // rescale `cur` (the src1 of a matmul) by a power of two, computed from its maximum absolute
     // keep both individual values and Q8 activation block sums within F16 range
@@ -1460,6 +1513,8 @@ struct llm_graph_context {
             ggml_tensor * k_scale = nullptr,
             ggml_tensor * v_scale = nullptr) const;
 
+    void build_attn_gather_file_kv(ggml_tensor *& k, ggml_tensor *& v, ggml_tensor *& kv_rows) const;
+
     llm_graph_input_attn_no_cache * build_attn_inp_no_cache() const;
 
     ggml_tensor * build_attn(
@@ -1477,6 +1532,18 @@ struct llm_graph_context {
 
     llm_graph_input_attn_kv * build_attn_inp_kv() const;
 
+    // store k_cur and v_cur in the cache as the build_attn() below does, without attending
+    void build_attn_store_kv(
+            llm_graph_input_attn_kv * inp,
+            ggml_tensor * k_cur,
+            ggml_tensor * v_cur,
+                    int   il) const;
+
+    // true for a ubatch of an MTP context whose block is read only through the K/V it stores: no outputs, and nothing taps
+    // the hidden state. LLAMA_MTP_KV_ONLY=0 always builds the whole block, LLAMA_MTP_KV_ONLY_Q35=0 only for the callers of this
+    // (qwen35, qwen35moe)
+    bool mtp_kv_only() const;
+
     ggml_tensor * build_attn(
             llm_graph_input_attn_kv * inp,
             ggml_tensor * wo,
@@ -1489,7 +1556,9 @@ struct llm_graph_context {
             ggml_tensor * v_mla, // [n_embd_head_v_mla, n_embd_head_v, n_head_v] // TODO: remove
                   float   kq_scale,
                     int   il,
-            ggml_tensor * mask = nullptr) const;
+            ggml_tensor * mask  = nullptr,
+            ggml_tensor * top_k = nullptr,
+                int64_t   n_kv_max = 0) const;
 
     llm_graph_input_attn_k  * build_attn_inp_k() const;
 
@@ -1539,6 +1608,11 @@ struct llm_graph_context {
                     int   il) const;
 
     bool can_use_fa_pos_mask() const;
+    // for the K/V row lists of a unified cache with several sequences (LLAMA_FA_UNIFIED_MASK=1)
+    bool can_use_fa_unified_mask() const;
+    // whether every full-attention layer has a kernel for the position mask
+    bool fa_pos_mask_layers_ok() const;
+    bool can_use_fa_pos_mask_rows() const;
 
     llm_graph_input_attn_kv_iswa * build_attn_inp_kv_iswa() const;
 

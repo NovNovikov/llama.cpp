@@ -93,6 +93,9 @@ struct llama_model_loader {
         // pass w to also record it, or nullptr to only ask
         bool add(const std::string & name, const ggml_tensor * t, const llama_tensor_weight * w);
 
+        // bytes of the tensors add() accepted, with or without w (a no_alloc measurement too): read on demand, never resident
+        size_t bytes = 0;
+
         bool any() const {
             return !ranges.empty();
         }
@@ -108,6 +111,16 @@ struct llama_model_loader {
             return it == ranges.end() ? none : it->second;
         }
 
+        size_t n_bytes() const {
+            size_t res = 0;
+            for (const auto & it : ranges) {
+                for (const auto & range : it.second) {
+                    res += range.second - range.first;
+                }
+            }
+            return res;
+        }
+
         // lazy tensors are gathered on the host, so no offload setting applies to them
         static ggml_backend_buffer_type_t buft();
 
@@ -121,6 +134,8 @@ struct llama_model_loader {
     llama_fver  fver;
 
     llama_mmaps mappings;
+
+    std::map<uint32_t, std::unique_ptr<llama_mmap>> q4u_mappings; // for the block checks before init_mappings()
 
     std::map<std::string, llama_tensor_weight, weight_name_comparer> weights_map;
     std::unordered_map<std::string, llama_model_kv_override> kv_overrides;

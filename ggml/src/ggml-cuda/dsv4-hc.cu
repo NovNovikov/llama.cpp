@@ -1,7 +1,12 @@
-#include "common.cuh"
+#include "common-context.cuh"
+#include "common-launch.cuh"
+#include "common-reduce.cuh"
 #include "convert.cuh"
 #include "dsv4-hc.cuh"
 #include "mmq.cuh"
+
+#include <atomic>
+#include <cstdlib>
 
 
 static constexpr int DSV4_HC = 4;
@@ -102,7 +107,8 @@ static __global__ void dsv4_hc_comb_f32(
     }
 }
 
-template <bool gated, typename T>
+// affine: weights = w_scale_out*sigmoid(weights*w_scale_in + w_base) + w_bias_out, the fused MUL -> ADD -> SIGMOID -> SCALE chain
+template <bool gated, bool affine, typename T>
 static __global__ void dsv4_hc_pre(
         const T * x,
         const T * weights,
@@ -118,7 +124,11 @@ static __global__ void dsv4_hc_pre(
         int64_t sw2,
         int64_t sd0,
         int64_t sd1,
-        float   scale) {
+        float   scale,
+        const float * w_scale_in,
+        const float * w_base,
+        float w_scale_out,
+        float w_bias_out) {
     ggml_cuda_pdl_lc();
     const int64_t ir = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     const int64_t nr = n_embd * n_tokens;
@@ -138,6 +148,9 @@ static __global__ void dsv4_hc_pre(
         float wv;
         if constexpr (gated) {
             wv = 1.0f / (1.0f + expf(-ggml_cuda_cast<float>(weights[i0*sw0 + ih*sw1 + it*sw2])));
+        } else if constexpr (affine) {
+            const float v = ggml_cuda_cast<float>(weights[ih*sw0 + it*sw1]) * w_scale_in[0] + w_base[ih];
+            wv = w_scale_out / (1.0f + expf(-v)) + w_bias_out;
         } else {
             wv = ggml_cuda_cast<float>(weights[ih*sw0 + it*sw1]);
         }
@@ -294,9 +307,14 @@ void ggml_cuda_op_dsv4_hc_comb(ggml_backend_cuda_context & ctx, ggml_tensor * ds
 }
 
 template <typename T>
-static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    const ggml_tensor * x       = dst->src[0];
-    const ggml_tensor * weights = dst->src[1];
+static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * weights_scale) {
+    const ggml_tensor * x = dst->src[0];
+
+    // when fused, read the raw weights from before the MUL -> ADD -> SIGMOID -> SCALE chain
+    const bool          affine  = weights_scale != nullptr;
+    const ggml_tensor * add     = affine ? weights_scale->src[0]->src[0] : nullptr;
+    const ggml_tensor * mul     = affine ? add->src[0] : nullptr;
+    const ggml_tensor * weights = affine ? mul->src[0] : dst->src[1];
 
     GGML_ASSERT(x->type == dst->type);
     GGML_ASSERT(weights->type == dst->type);
@@ -318,23 +336,36 @@ static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
     const dim3 grid_dims((nr + block_size - 1) / block_size, 1, 1);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
 
-    auto kernel = gated ? dsv4_hc_pre<true, T> : dsv4_hc_pre<false, T>;
+    GGML_ASSERT(!(gated && affine));
+
+    auto kernel = gated ? dsv4_hc_pre<true, false, T> : (affine ? dsv4_hc_pre<false, true, T> : dsv4_hc_pre<false, false, T>);
     ggml_cuda_kernel_launch(kernel, launch_params,
             (const T *) x->data, (const T *) weights->data, (T *) dst->data,
             n_embd, hc, n_tokens,
             nbx0 / sizeof(T), nbx1 / sizeof(T), nbx2 / sizeof(T),
             nbw0 / sizeof(T), nbw1 / sizeof(T), nbw2 / sizeof(T),
             nbd0 / sizeof(T), nbd1 / sizeof(T),
-            scale);
+            scale,
+            affine ? (const float *) mul->src[1]->data : nullptr, affine ? (const float *) add->src[1]->data : nullptr,
+            affine ? ggml_get_op_params_f32(weights_scale, 0) : 1.0f, affine ? ggml_get_op_params_f32(weights_scale, 1) : 0.0f);
 }
 
-void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+static bool dsv4_hc_pre_q8_1(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
+void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * weights_scale) {
+#if !defined(GGML_USE_HIP) // not needed there: hc-mix2.cu has the mixer of small steps
+    if (weights_scale == nullptr && dsv4_hc_pre_q8_1(ctx, dst)) {
+        return;
+    }
+#endif // !defined(GGML_USE_HIP)
+    // the fused weights chain is F32 only
+    GGML_ASSERT(weights_scale == nullptr || dst->type == GGML_TYPE_F32);
     switch (dst->type) {
         case GGML_TYPE_F32:
-            dsv4_hc_pre_cuda<float>(ctx, dst);
+            dsv4_hc_pre_cuda<float>(ctx, dst, weights_scale);
             break;
         case GGML_TYPE_BF16:
-            dsv4_hc_pre_cuda<nv_bfloat16>(ctx, dst);
+            dsv4_hc_pre_cuda<nv_bfloat16>(ctx, dst, nullptr);
             break;
         default:
             GGML_ABORT("unsupported type: %s", ggml_type_name(dst->type));
@@ -416,12 +447,79 @@ struct alignas(4) hc_mmq_i8x4 {
 static_assert(sizeof(hc_mmq_i8x4) == 4);
 } // namespace
 
+// writes the 4 values v of float4 lane i4 of a row to its q8_1 blocks: one block = 8 consecutive lanes, amax = max |v| of this lane, same bits as quantize_q8_1
+static __device__ __forceinline__ void hc_q8_1_store4(block_q8_1 * row, const int64_t i4, const float4 v, float amax) {
+    amax = warp_reduce_max<8>(amax);
+
+    const float  d  = amax / 127.0f;
+    const int8_t q0 = amax == 0.0f ? 0 : roundf(v.x / d);
+    const int8_t q1 = amax == 0.0f ? 0 : roundf(v.y / d);
+    const int8_t q2 = amax == 0.0f ? 0 : roundf(v.z / d);
+    const int8_t q3 = amax == 0.0f ? 0 : roundf(v.w / d);
+
+    const int sum = warp_reduce_sum<8>((int) q0 + q1 + q2 + q3);
+
+    block_q8_1 * b = row + i4 / 8;
+    char4 qv;
+    qv.x = q0; qv.y = q1; qv.z = q2; qv.w = q3;
+    ((char4 *) b->qs)[i4 % 8] = qv;
+    if (i4 % 8 == 0) {
+        b->ds = make_half2(d, d * sum);
+    }
+}
+
+// the q8_1 layout MMQ reads for a weight type: a copy of mmq_get_q8_1_ds_layout in quantize.cu (static there since #34513)
+static mmq_q8_1_ds_layout dsv4_hc_q8_1_ds_layout(const ggml_type type_x) {
+    switch (type_x) {
+        case GGML_TYPE_Q1_0:
+        case GGML_TYPE_Q2_0:
+        case GGML_TYPE_TQ1_0:
+        case GGML_TYPE_TQ2_0:
+            return MMQ_Q8_1_DS_LAYOUT_D4;
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_1:
+            return MMQ_Q8_1_DS_LAYOUT_DS4;
+        case GGML_TYPE_Q5_0:
+            return MMQ_Q8_1_DS_LAYOUT_D4;
+        case GGML_TYPE_Q5_1:
+            return MMQ_Q8_1_DS_LAYOUT_DS4;
+        case GGML_TYPE_Q8_0:
+            return MMQ_Q8_1_DS_LAYOUT_D4;
+        case GGML_TYPE_MXFP4:
+            return MMQ_Q8_1_DS_LAYOUT_D4;
+        case GGML_TYPE_NVFP4:
+            return MMQ_Q8_1_DS_LAYOUT_D4;
+        case GGML_TYPE_Q2_K:
+            return MMQ_Q8_1_DS_LAYOUT_D4;
+        case GGML_TYPE_Q3_K:
+            return MMQ_Q8_1_DS_LAYOUT_D4;
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+            return MMQ_Q8_1_DS_LAYOUT_DS4;
+        case GGML_TYPE_Q6_K:
+        case GGML_TYPE_IQ2_XXS:
+        case GGML_TYPE_IQ2_XS:
+        case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_IQ3_S:
+            return MMQ_Q8_1_DS_LAYOUT_D4;
+        case GGML_TYPE_IQ1_S:
+            return MMQ_Q8_1_DS_LAYOUT_DS4;
+        case GGML_TYPE_IQ4_XS:
+        case GGML_TYPE_IQ4_NL:
+            return MMQ_Q8_1_DS_LAYOUT_D4;
+        default:
+            GGML_ABORT("fatal error");
+    }
+}
+
 // Fused prompt Hyper-Connection prologue:
 //   if has_post: res_hc[i0, ih, it] = residual[i0, ih, it] + block_out[i0, it] * post_val(ih, it)
 //   inv_rms[ih, it] = rsqrt(mean(x^2) + eps) -> hc_scales[it * hc + ih]
 //   xn = (x * inv_rms) * w_norm -> quantized directly to block_q8_1_mmq (no intermediate xn tensor in HBM).
+// linear: rows of block_q8_1 in the src1 layout of mul_mat_vec_q with the expressions of quantize_q8_1, so the same bits (ds_layout is unused).
 // One CUDA block per (ih, it); blockDim.x is a multiple of WARP_SIZE (n_embd / 4 when n_embd <= 2048, else 512 with vpt = 2).
-template <bool has_post, bool gated, mmq_q8_1_ds_layout ds_layout, int vpt>
+template <bool has_post, bool gated, mmq_q8_1_ds_layout ds_layout, int vpt, bool linear = false>
 static __global__ void dsv4_hc_post_rms_q8_1_f32(
         const float * __restrict__ x_in,
         const float * __restrict__ block_out,
@@ -496,8 +594,8 @@ static __global__ void dsv4_hc_post_rms_q8_1_f32(
     block_q8_1_mmq * y = (block_q8_1_mmq *) vy;
     const int64_t k_blocks_per_hc = n_embd / QK8_1_MMQ;
 
-    constexpr int vals_per_scale = ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 64 : 32;
-    constexpr int vals_per_sum   = ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 16 : 32;
+    constexpr int vals_per_scale = 32;
+    constexpr int vals_per_sum   = 32;
 
 #pragma unroll
     for (int k = 0; k < vpt; ++k) {
@@ -514,6 +612,11 @@ static __global__ void dsv4_hc_post_rms_q8_1_f32(
             amax = fmaxf(amax, fabsf(v.y));
             amax = fmaxf(amax, fabsf(v.z));
             amax = fmaxf(amax, fabsf(v.w));
+
+            if constexpr (linear) {
+                hc_q8_1_store4((block_q8_1 *) vy + row_off / QK8_1, i4, v, amax);
+                continue;
+            }
 
 #pragma unroll
             for (int offset = vals_per_scale / 8; offset > 0; offset >>= 1) {
@@ -545,14 +648,7 @@ static __global__ void dsv4_hc_post_rms_q8_1_f32(
 
             ggml_cuda_memcpy_1<4>(y[ib].qs + iqs, &q);
 
-            if constexpr (ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6) {
-                if (iqs % 16 == 0 && iqs < 96) {
-                    y[ib].d2s6[2 + iqs / 16] = sum;
-                    if (iqs % 64 == 0) {
-                        y[ib].d2s6[iqs / 64] = d;
-                    }
-                }
-            } else if (iqs % 32 == 0) {
+            if (iqs % 32 == 0) {
                 if constexpr (ds_layout == MMQ_Q8_1_DS_LAYOUT_DS4) {
                     y[ib].ds4[iqs / 32] = make_half2(d, sum);
                 } else {
@@ -629,11 +725,6 @@ static void dsv4_hc_post_rms_q8_1_launch_ds(
                     launch_params, vpt, x_in, block_out, residual, post, w_norm, res_hc, vy, hc_scales,
                     n_embd, hc, n_tokens, sp0, sp1, w_norm_has_hc, gate_in, gate_out, eps);
             break;
-        case MMQ_Q8_1_DS_LAYOUT_D2S6:
-            dsv4_hc_post_rms_q8_1_launch_vpt<has_post, gated, MMQ_Q8_1_DS_LAYOUT_D2S6>(
-                    launch_params, vpt, x_in, block_out, residual, post, w_norm, res_hc, vy, hc_scales,
-                    n_embd, hc, n_tokens, sp0, sp1, w_norm_has_hc, gate_in, gate_out, eps);
-            break;
         default:
             GGML_ABORT("unsupported mmq_q8_1_ds_layout");
     }
@@ -649,7 +740,8 @@ void ggml_cuda_op_dsv4_hc_post_rms_q8_1(
         const float rms_eps,
         const ggml_type type_w_down,
         void * src1_q8_1,
-        float * hc_scales) {
+        float * hc_scales,
+        const bool linear) {
     GGML_ASSERT(x_in->type == GGML_TYPE_F32 && ggml_is_contiguous(x_in));
     GGML_ASSERT(w_norm->type == GGML_TYPE_F32 && ggml_is_contiguous(w_norm));
 
@@ -704,7 +796,19 @@ void ggml_cuda_op_dsv4_hc_post_rms_q8_1(
     const dim3 grid_dims((unsigned int) n_tokens, (unsigned int) hc, 1);
     const dim3 block_dims((unsigned int) block_size, 1, 1);
     const ggml_cuda_kernel_launch_params launch_params(grid_dims, block_dims, 0, ctx.stream());
-    const mmq_q8_1_ds_layout ds_layout = mmq_get_q8_1_ds_layout(type_w_down);
+    if (linear) {
+        GGML_ASSERT(vpt == 1 && n_embd4 % 8 == 0);
+        constexpr mmq_q8_1_ds_layout DS = MMQ_Q8_1_DS_LAYOUT_DS4; // unused
+        auto kernel = !has_post ? dsv4_hc_post_rms_q8_1_f32<false, false, DS, 1, true> :
+            gated ? dsv4_hc_post_rms_q8_1_f32<true, true, DS, 1, true> : dsv4_hc_post_rms_q8_1_f32<true, false, DS, 1, true>;
+        ggml_cuda_kernel_launch(kernel, launch_params,
+                (const float *) x_in->data, block_out_d, residual_d, post_d, (const float *) w_norm->data,
+                res_hc_d, src1_q8_1, hc_scales,
+                n_embd, hc, n_tokens, sp0, sp1, w_norm_has_hc, gate_in, gate_out, rms_eps);
+        return;
+    }
+
+    const mmq_q8_1_ds_layout ds_layout = dsv4_hc_q8_1_ds_layout(type_w_down);
 
     if (has_post) {
         if (gated) {
@@ -731,6 +835,8 @@ void ggml_cuda_op_dsv4_hc_post_rms_q8_1(
 
 // Vectorized scale-on-the-fly gated DSV4_HC_PRE:
 //   dst[i0, it] = scale * sum_{ih=0..hc-1} ((x[i0, ih, it] * hc_scales[it*hc + ih]) * w_norm[i0, ih]) * sigmoid(gate[i0, ih, it])
+// scaled = false: x is normalized already (hc_scales and w_norm are unused), do_q8_1: also write dst as the q8_1 rows of quantize_q8_1 to vy
+template <bool scaled, bool do_q8_1>
 static __global__ void dsv4_hc_pre_scaled_f32(
         const float * __restrict__ x,
         const float * __restrict__ gate,
@@ -741,7 +847,8 @@ static __global__ void dsv4_hc_pre_scaled_f32(
         const int64_t hc,
         const int64_t n_tokens,
         const bool    w_norm_has_hc,
-        const float   scale) {
+        const float   scale,
+        void * __restrict__ vy) {
     ggml_cuda_pdl_lc();
 
     const int64_t n_embd4 = n_embd / 4;
@@ -757,7 +864,7 @@ static __global__ void dsv4_hc_pre_scaled_f32(
     const int64_t i0_4 = ir4 % n_embd4;
     const int64_t it   = ir4 / n_embd4;
 
-    const float4 w0 = w_norm_has_hc ? make_float4(0.0f, 0.0f, 0.0f, 0.0f) : ((const float4 *) w_norm)[i0_4];
+    const float4 w0 = w_norm_has_hc || !scaled ? make_float4(0.0f, 0.0f, 0.0f, 0.0f) : ((const float4 *) w_norm)[i0_4];
 
     float sx = 0.0f;
     float sy = 0.0f;
@@ -765,16 +872,16 @@ static __global__ void dsv4_hc_pre_scaled_f32(
     float sw = 0.0f;
 
     for (int64_t ih = 0; ih < hc; ++ih) {
-        const float   inv_rms = hc_scales[it * hc + ih];
+        const float   inv_rms = scaled ? hc_scales[it * hc + ih] : 1.0f;
         const int64_t row_off = (it * hc + ih) * n_embd;
         const float4  xv      = ((const float4 *) (x + row_off))[i0_4];
         const float4  gv      = ((const float4 *) (gate + row_off))[i0_4];
         const float4  wv      = w_norm_has_hc ? ((const float4 *) (w_norm + ih * n_embd))[i0_4] : w0;
 
-        const float xnx = (xv.x * inv_rms) * wv.x;
-        const float xny = (xv.y * inv_rms) * wv.y;
-        const float xnz = (xv.z * inv_rms) * wv.z;
-        const float xnw = (xv.w * inv_rms) * wv.w;
+        const float xnx = scaled ? (xv.x * inv_rms) * wv.x : xv.x;
+        const float xny = scaled ? (xv.y * inv_rms) * wv.y : xv.y;
+        const float xnz = scaled ? (xv.z * inv_rms) * wv.z : xv.z;
+        const float xnw = scaled ? (xv.w * inv_rms) * wv.w : xv.w;
 
         sx += xnx * (1.0f / (1.0f + expf(-gv.x)));
         sy += xny * (1.0f / (1.0f + expf(-gv.y)));
@@ -782,7 +889,79 @@ static __global__ void dsv4_hc_pre_scaled_f32(
         sw += xnw * (1.0f / (1.0f + expf(-gv.w)));
     }
 
-    ((float4 *) (dst + it * n_embd))[i0_4] = make_float4(scale * sx, scale * sy, scale * sz, scale * sw);
+    const float4 r = make_float4(scale * sx, scale * sy, scale * sz, scale * sw);
+    ((float4 *) (dst + it * n_embd))[i0_4] = r;
+    if constexpr (do_q8_1) {
+        // the grid has no lanes beyond the last block: 256 lanes per CUDA block, 8 per q8_1 block, n_embd4 % 8 == 0
+        hc_q8_1_store4((block_q8_1 *) vy + it * (n_embd / QK8_1), i0_4, r, fmaxf(fmaxf(fabsf(r.x), fabsf(r.y)), fmaxf(fabsf(r.z), fabsf(r.w))));
+    }
+}
+
+// GGML_CUDA_HC_PRE_FINE=1 (default off): the kernel above with one value per thread. For the few tokens of a step the time of one thread counts, not the
+// number of threads: four values with their gates of hc streams each are 16 exponentials and divisions in a row. Same expressions per value, same bits.
+template <bool scaled, bool do_q8_1>
+static __global__ void dsv4_hc_pre_fine_f32(
+        const float * __restrict__ x,
+        const float * __restrict__ gate,
+        const float * __restrict__ w_norm,
+        const float * __restrict__ hc_scales,
+        float * __restrict__ dst,
+        const int     n_embd,
+        const int     hc,
+        const int     n_tokens,
+        const bool    w_norm_has_hc,
+        const float   scale,
+        void * __restrict__ vy) {
+    ggml_cuda_pdl_lc();
+    const int i = (int) (blockDim.x*blockIdx.x + threadIdx.x);
+    // n_embd % QK8_1 == 0 with do_q8_1: the lanes of a warp are one q8_1 block, and either all or none of them are past the end
+    if (i >= n_embd*n_tokens) {
+        return;
+    }
+    const int it = i / n_embd;
+    const int i0 = i - it*n_embd;
+    ggml_cuda_pdl_sync();
+
+    float s = 0.0f;
+    for (int ih = 0; ih < hc; ++ih) {
+        const int   k  = (it*hc + ih)*n_embd + i0;
+        const float xv = x[k];
+        const float xn = scaled ? (xv * hc_scales[it*hc + ih]) * w_norm[w_norm_has_hc ? ih*n_embd + i0 : i0] : xv;
+        s += xn * (1.0f / (1.0f + expf(-gate[k])));
+    }
+    const float r = scale * s;
+    dst[i] = r;
+
+    if constexpr (do_q8_1) {
+        const float  amax = warp_reduce_max<QK8_1>(fabsf(r));
+        const float  d    = amax / 127.0f;
+        const int8_t q    = amax == 0.0f ? 0 : roundf(r / d);
+        const int    sum  = warp_reduce_sum<QK8_1>((int) q);
+        block_q8_1 * b = (block_q8_1 *) vy + i / QK8_1;
+        b->qs[i % QK8_1] = q;
+        if (i % QK8_1 == 0) {
+            b->ds = make_half2(d, d * sum);
+        }
+    }
+}
+
+// launches the fine kernel if it is enabled for this step
+static bool dsv4_hc_pre_fine(ggml_backend_cuda_context & ctx, const float * x, const float * gate, const float * w_norm, const float * hc_scales, float * dst,
+        const int64_t n_embd, const int64_t hc, const int64_t n_tokens, const bool w_norm_has_hc, const float scale, void * vy) {
+    static const bool enabled = [] { const char * env = getenv("GGML_CUDA_HC_PRE_FINE"); return env != nullptr && atoi(env) != 0; }();
+    if (!enabled || n_tokens > 8 || n_embd % QK8_1 != 0) {
+        return false;
+    }
+    constexpr int block_size = 256;
+    const ggml_cuda_kernel_launch_params launch_params(dim3((unsigned int) ((n_embd*n_tokens + block_size - 1) / block_size), 1, 1), dim3(block_size, 1, 1), 0, ctx.stream());
+    auto kernel = w_norm != nullptr ? (vy != nullptr ? dsv4_hc_pre_fine_f32<true, true>  : dsv4_hc_pre_fine_f32<true, false>)
+                                    : (vy != nullptr ? dsv4_hc_pre_fine_f32<false, true> : dsv4_hc_pre_fine_f32<false, false>);
+    ggml_cuda_kernel_launch(kernel, launch_params, x, gate, w_norm, hc_scales, dst, (int) n_embd, (int) hc, (int) n_tokens, w_norm_has_hc, scale, vy);
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true)) {
+        GGML_LOG_INFO("%s: hyper-connection read of %lld tokens with one value per thread (GGML_CUDA_HC_PRE_FINE=1)\n", __func__, (long long) n_tokens);
+    }
+    return true;
 }
 
 void ggml_cuda_op_dsv4_hc_pre_scaled(
@@ -814,8 +993,43 @@ void ggml_cuda_op_dsv4_hc_pre_scaled(
     const dim3    grid_dims((unsigned int) ((nr4 + block_size - 1) / block_size), 1, 1);
     const ggml_cuda_kernel_launch_params launch_params(grid_dims, block_dims, 0, ctx.stream());
 
-    ggml_cuda_kernel_launch(dsv4_hc_pre_scaled_f32, launch_params,
+    void * vy = ggml_cuda_q8_1_once_put(ctx, dst);
+    if (dsv4_hc_pre_fine(ctx, (const float *) x_in->data, (const float *) gate->data, (const float *) w_norm->data, hc_scales, (float *) dst->data,
+            n_embd, hc, n_tokens, w_norm_has_hc, scale, vy)) {
+        return;
+    }
+    auto kernel = vy != nullptr ? dsv4_hc_pre_scaled_f32<true, true> : dsv4_hc_pre_scaled_f32<true, false>;
+    ggml_cuda_kernel_launch(kernel, launch_params,
             (const float *) x_in->data, (const float *) gate->data, (const float *) w_norm->data,
             hc_scales, (float *) dst->data,
-            n_embd, hc, n_tokens, w_norm_has_hc, scale);
+            n_embd, hc, n_tokens, w_norm_has_hc, scale, vy);
+}
+
+// GGML_CUDA_Q8_1_ONCE: a gated DSV4_HC_PRE that also writes the q8_1 rows of its output
+static bool dsv4_hc_pre_q8_1(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * x    = dst->src[0];
+    const ggml_tensor * gate = dst->src[1];
+    if (ggml_get_op_params_i32(dst, 1) == 0 || x->ne[3] != 1 || !ggml_are_same_shape(x, gate)) {
+        return false;
+    }
+    for (const ggml_tensor * t : { x, gate, (const ggml_tensor *) dst }) {
+        if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || (uintptr_t) t->data % 16 != 0) {
+            return false;
+        }
+    }
+    void * vy = ggml_cuda_q8_1_once_put(ctx, dst);
+    if (vy == nullptr) {
+        return false;
+    }
+    if (dsv4_hc_pre_fine(ctx, (const float *) x->data, (const float *) gate->data, nullptr, nullptr, (float *) dst->data,
+            x->ne[0], x->ne[1], x->ne[2], false, ggml_get_op_params_f32(dst, 0), vy)) {
+        return true;
+    }
+    const int     block_size = 256;
+    const int64_t nr4        = (x->ne[0] / 4) * x->ne[2];
+    const ggml_cuda_kernel_launch_params launch_params(dim3((unsigned int) ((nr4 + block_size - 1) / block_size), 1, 1), dim3(block_size, 1, 1), 0, ctx.stream());
+    ggml_cuda_kernel_launch(dsv4_hc_pre_scaled_f32<false, true>, launch_params,
+            (const float *) x->data, (const float *) gate->data, (const float *) nullptr, (const float *) nullptr, (float *) dst->data,
+            x->ne[0], x->ne[1], x->ne[2], false, ggml_get_op_params_f32(dst, 0), vy);
+    return true;
 }

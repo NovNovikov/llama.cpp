@@ -1,6 +1,10 @@
+#include "common-context.cuh"
+#include "common-launch.cuh"
+#include "common-fastdiv.cuh"
 #include "getrows.cuh"
 #include "dequantize.cuh"
 #include "convert.cuh"
+#include "ggml-fa-hot.h"
 
 template<int qk, int qr, dequantize_kernel_t dequantize_kernel, typename dst_t>
 static __global__ void k_get_rows(
@@ -482,6 +486,14 @@ static void ggml_cuda_get_rows_switch_src0_type(
             get_rows_cuda_q<QK2_0, QR2_0, dequantize_q2_0>(src0_d, src1_d, dst_d,
                 ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
             break;
+        case GGML_TYPE_TQ1_0:
+            get_rows_cuda_q<QK_K, QR_TQ1_0, dequantize_tq1_0>(src0_d, src1_d, dst_d,
+                ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
+            break;
+        case GGML_TYPE_TQ2_0:
+            get_rows_cuda_q<QK_K, QR_TQ2_0, dequantize_tq2_0>(src0_d, src1_d, dst_d,
+                ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
+            break;
         case GGML_TYPE_Q4_0:
             get_rows_cuda_q<QK4_0, QR4_0, dequantize_q4_0>(src0_d, src1_d, dst_d,
                 ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
@@ -599,7 +611,68 @@ void get_rows_cuda(
     }
 }
 
+// rows of single heads of a K/V cache with blocks of cells in a second type (ggml_get_rows_set_hot)
+template <typename T>
+static __device__ __forceinline__ float get_rows_hot_value(const char * row, const int i) {
+    if constexpr (std::is_same_v<T, block_q8_0>) {
+        const T & x = ((const T *) row)[i/32];
+        return __half2float(*(const half *) &x.d)*x.qs[i%32];
+    } else if constexpr (std::is_same_v<T, block_q4_0>) {
+        const T & x = ((const T *) row)[i/32];
+        const int q = x.qs[i%16];
+        return __half2float(*(const half *) &x.d)*((i%32 < 16 ? q & 0xF : q >> 4) - 8);
+    } else {
+        return __half2float(((const half *) row)[i]);
+    }
+}
+
+// grid: x = entry of the list, y = stream
+template <typename T_cold, typename T_hot>
+static __global__ void k_get_rows_hot(
+        const char * __restrict__ src0, const int32_t * __restrict__ src1, const char * __restrict__ hot, const int32_t * __restrict__ map,
+        float * __restrict__ dst, const int n, const int n_head, const int n_map,
+        const int64_t nb01, const int64_t nb02, const int64_t s11, const int64_t nbh, const int64_t nbh_head, const int64_t s1, const int64_t s2) {
+    const int     r    = src1[blockIdx.x + blockIdx.y*s11];
+    const int     cell = r/n_head;
+    const int     slot = map[int64_t(blockIdx.y)*n_map + cell/GGML_FA_HOT_BLOCK];
+    const char  * cold_row = src0 + r*nb01 + blockIdx.y*nb02;
+    const char  * hot_row  = hot + (int64_t(slot)*GGML_FA_HOT_BLOCK + cell%GGML_FA_HOT_BLOCK)*nbh + (r%n_head)*nbh_head;
+    float       * out  = dst + blockIdx.x*s1 + blockIdx.y*s2;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        out[i] = slot >= 0 ? get_rows_hot_value<T_hot>(hot_row, i) : get_rows_hot_value<T_cold>(cold_row, i);
+    }
+}
+
+static void ggml_cuda_op_get_rows_hot(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    const ggml_tensor * hot  = dst->src[2];
+    const ggml_tensor * map  = dst->src[3];
+    GGML_ASSERT(dst->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_I32 && src1->ne[2] == 1 && src1->ne[3] == 1);
+    GGML_ASSERT(src1->ne[1] == src0->ne[2] && src1->nb[0] == sizeof(int32_t) && dst->nb[0] == sizeof(float));
+    const int n = src0->ne[0];
+    const auto launch = [&](auto kernel) {
+        kernel<<<dim3(src1->ne[0], src1->ne[1], 1), n <= 64 ? 64 : 128, 0, ctx.stream()>>>(
+            (const char *) src0->data, (const int32_t *) src1->data, (const char *) hot->data, (const int32_t *) map->data, (float *) dst->data,
+            n, int(hot->ne[0]/n), int(map->ne[0]), src0->nb[1], src0->nb[2], src1->nb[1]/sizeof(int32_t),
+            hot->nb[1], ggml_row_size(hot->type, n), dst->nb[1]/sizeof(float), dst->nb[2]/sizeof(float));
+        CUDA_CHECK(cudaGetLastError());
+    };
+    const ggml_type c = src0->type;
+    const ggml_type h = hot->type;
+    if      (c == GGML_TYPE_Q4_0 && h == GGML_TYPE_Q8_0) { launch(k_get_rows_hot<block_q4_0, block_q8_0>); }
+    else if (c == GGML_TYPE_Q4_0 && h == GGML_TYPE_F16)  { launch(k_get_rows_hot<block_q4_0, half>); }
+    else if (c == GGML_TYPE_Q8_0 && h == GGML_TYPE_F16)  { launch(k_get_rows_hot<block_q8_0, half>); }
+    else if (c == GGML_TYPE_Q4_0 && h == GGML_TYPE_Q4_0) { launch(k_get_rows_hot<block_q4_0, block_q4_0>); }
+    else if (c == GGML_TYPE_Q8_0 && h == GGML_TYPE_Q8_0) { launch(k_get_rows_hot<block_q8_0, block_q8_0>); }
+    else { GGML_ABORT("fatal error"); }
+}
+
 void ggml_cuda_op_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    if (dst->src[2]) {
+        ggml_cuda_op_get_rows_hot(ctx, dst);
+        return;
+    }
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
 
@@ -616,6 +689,97 @@ void ggml_cuda_op_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     get_rows_cuda(src0->data, src0->type, (const int32_t *) src1->data, dst->data, dst->type,
         ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
+}
+
+// int4 vectors that one block of k_get_rows_join copies
+#define GET_ROWS_JOIN_CHUNK 512
+
+struct ggml_cuda_get_rows_join_entry {
+    const char * src;
+    int4       * dst;
+    uint32_t     nb1;   // bytes from one source row to the next
+    uint32_t     n;     // int4 vectors per row
+    uint32_t     first; // first block of this gather
+    uint32_t     parts; // blocks per row
+};
+
+struct ggml_cuda_get_rows_join_args {
+    const int32_t *               rows;
+    int32_t                       n;
+    ggml_cuda_get_rows_join_entry e[GGML_CUDA_GET_ROWS_JOIN_MAX];
+};
+
+static_assert(sizeof(ggml_cuda_get_rows_join_args) <= 4096, "kernel arguments are limited to 4 KB");
+
+static __global__ void k_get_rows_join(const ggml_cuda_get_rows_join_args args) {
+    ggml_cuda_pdl_lc();
+
+    // the last gather that starts at or before this block
+    int lo = 0;
+    int hi = args.n - 1;
+    while (lo < hi) {
+        const int mid = (lo + hi + 1) / 2;
+        if (args.e[mid].first <= blockIdx.x) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+
+    const uint32_t n     = args.e[lo].n;
+    const uint32_t parts = args.e[lo].parts;
+    const uint32_t ib    = blockIdx.x - args.e[lo].first;
+    const uint32_t row   = ib / parts;
+    const uint32_t part  = ib - row*parts;
+
+    int4 * GGML_CUDA_RESTRICT dst = args.e[lo].dst + (size_t) row*n;
+
+    ggml_cuda_pdl_sync();
+    const int4 * GGML_CUDA_RESTRICT src = (const int4 *) (args.e[lo].src + (int64_t) args.rows[row]*args.e[lo].nb1);
+
+    const uint32_t end = part + 1 < parts ? (part + 1)*GET_ROWS_JOIN_CHUNK : n;
+    for (uint32_t i = part*GET_ROWS_JOIN_CHUNK + threadIdx.x; i < end; i += blockDim.x) {
+        dst[i] = src[i];
+    }
+}
+
+bool ggml_cuda_get_rows_join_supported(const ggml_tensor * node) {
+    if (node->op != GGML_OP_GET_ROWS) {
+        return false;
+    }
+    const ggml_tensor * src  = node->src[0];
+    const ggml_tensor * rows = node->src[1];
+    return node->type == GGML_TYPE_F32 && src->type == GGML_TYPE_F32 && rows->type == GGML_TYPE_I32 &&
+        ggml_is_contiguous(node) && ggml_is_contiguous(rows) && ggml_nrows(rows) == 1 && rows->ne[0] <= GGML_CUDA_GET_ROWS_JOIN_MAX_ROWS &&
+        src->ne[2] == 1 && src->ne[3] == 1 && src->nb[0] == sizeof(float) &&
+        src->ne[0] % 4 == 0 && src->ne[0] <= INT32_MAX && src->nb[1] % sizeof(int4) == 0 && src->nb[1] <= UINT32_MAX &&
+        (uintptr_t) src->data % sizeof(int4) == 0 && (uintptr_t) node->data % sizeof(int4) == 0;
+}
+
+void ggml_cuda_op_get_rows_join(ggml_backend_cuda_context & ctx, ggml_tensor * const * nodes, int n) {
+    GGML_ASSERT(n > 0 && n <= GGML_CUDA_GET_ROWS_JOIN_MAX);
+
+    ggml_cuda_get_rows_join_args args = {};
+    args.rows = (const int32_t *) nodes[0]->src[1]->data;
+    args.n    = n;
+
+    uint32_t n_blocks = 0;
+    for (int i = 0; i < n; ++i) {
+        const ggml_tensor * src = nodes[i]->src[0];
+
+        ggml_cuda_get_rows_join_entry & e = args.e[i];
+        e.src   = (const char *) src->data;
+        e.dst   = (int4 *) nodes[i]->data;
+        e.nb1   = (uint32_t) src->nb[1];
+        e.n     = (uint32_t) (src->ne[0] / 4);
+        e.first = n_blocks;
+        e.parts = (e.n + GET_ROWS_JOIN_CHUNK - 1) / GET_ROWS_JOIN_CHUNK;
+
+        n_blocks += e.parts*(uint32_t) nodes[i]->ne[1];
+    }
+
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params{dim3(n_blocks, 1, 1), dim3(128, 1, 1), 0, ctx.stream()};
+    ggml_cuda_kernel_launch(k_get_rows_join, launch_params, args);
 }
 
 void ggml_cuda_op_get_rows_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {

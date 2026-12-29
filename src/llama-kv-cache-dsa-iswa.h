@@ -26,7 +26,9 @@ public:
                      uint32_t   n_ubatch,
         const layer_filter_cb & filter_mla,
         const layer_filter_cb & filter_lid,
-        const  layer_reuse_cb & reuse);
+        const  layer_reuse_cb & reuse,
+                 const char *   mmap_dir = nullptr,
+        const layer_filter_cb & filter_mmap = nullptr);
 
     ~llama_kv_cache_dsa_iswa() = default;
 
@@ -55,13 +57,19 @@ public:
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
     void seq_keep(llama_seq_id seq_id)                                                          override;
+    void seq_wipe(llama_seq_id seq_id)                                                          override;
     void seq_add (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, llama_pos shift) override;
     void seq_div (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, int d) override;
 
     llama_pos seq_pos_min(llama_seq_id seq_id) const override;
     llama_pos seq_pos_max(llama_seq_id seq_id) const override;
+    llama_pos seq_window_start(llama_seq_id seq_id, llama_pos p_end) const override { return kv_dsa->seq_window_start(seq_id, p_end); }
+    uint32_t window_seqs(uint32_t n_want) override { return kv_dsa->window_seqs(n_want); }
+    bool window_stats(llama_memory_window_info & info) const override { return kv_dsa->window_stats(info); }
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
+
+    uint32_t n_layers_in_file() const override;
 
     // state write/load
 

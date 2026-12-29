@@ -232,7 +232,11 @@ static void slot_save_enforce_limits(const std::string & dir,
     for (size_t i = 0; i < units.size(); ++i) {
         const auto & u = units[i];
         if (u.name == target_name) { replaced = i; protected_node[i] = true; }
-        if (u.pinned) { protected_node[i] = true; }
+        // A rolling upgrade, rollback or different model can have its own namespace
+        // in this directory. Count it toward the shared cap, but do not delete it.
+        if (u.pinned || u.name.compare(0, 21, target_name, 0, 21) != 0) {
+            protected_node[i] = true;
+        }
         if (!u.state_exists) { continue; }
         const auto k = self_key(i);
         if (!by_key.count(k) || u.name.find("-delta-v2.bin") != std::string::npos) { by_key[k] = i; }

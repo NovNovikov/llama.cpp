@@ -29,10 +29,14 @@ Gemma4 assistant: 4a23d62bae05a3aa7da20fa4190d38dd61fccff4f999f20f50adae584c70d5
 # This suite isolates the mandatory S/F/L contract using a count cap below the
 # optional future-assistant rolling snapshot threshold. The growing suites
 # separately cover default unlimited retention and bounded prospective saves.
-import argparse, copy, json, pathlib, re, shutil, socket, subprocess, time, urllib.request
+import argparse, copy, json, os, pathlib, re, shutil, socket, subprocess, time, urllib.request
 
 def main():
-    p=argparse.ArgumentParser(); p.add_argument('--server',type=pathlib.Path,required=True);p.add_argument('--model',type=pathlib.Path,required=True);p.add_argument('--draft',type=pathlib.Path);p.add_argument('--out',type=pathlib.Path,required=True);p.add_argument('--allow-zero-accept',action='store_true');p.add_argument('--zero-aux-ok',action='store_true'); a=p.parse_args()
+    p=argparse.ArgumentParser(); p.add_argument('--server',type=pathlib.Path,required=True);p.add_argument('--model',type=pathlib.Path,required=True);p.add_argument('--draft',type=pathlib.Path);p.add_argument('--out',type=pathlib.Path,required=True);p.add_argument('--allow-zero-accept',action='store_true');p.add_argument('--zero-aux-ok',action='store_true'); p.add_argument('--incall',action='store_true',
+        help='exercise a nonzero draft segment with LLAMA_SERVER_CKPT_INCALL=1 on separate-draft MTP'); a=p.parse_args()
+    if a.incall:
+        assert not a.draft, '--incall requires separate draft KV (Qwen)'
+        os.environ['LLAMA_SERVER_CKPT_INCALL'] = '1'
     root=a.out.resolve();root.mkdir(parents=True,exist_ok=False)
     template=root/'template.jinja';template.write_text("{% for message in messages %}{% if message.role == 'system' %}SSSSS{% elif message.role == 'user' %}UUUUU{% elif message.role == 'assistant' %}AAAAA{% endif %}{{ message.content }}EEEEE{% endfor %}{% if add_generation_prompt %}AAAAA{% endif %}")
     messages=[{'role':'system','content':'abcde'*20}]
@@ -47,6 +51,9 @@ def main():
             self.label=label;self.directory=root/cache;self.directory.mkdir(exist_ok=True);self.auto=auto;self.spec=spec
             with socket.socket() as sock:sock.bind(('127.0.0.1',0));self.port=sock.getsockname()[1]
             self.logpath=root/(label+'.log');self.cmd=[str(a.server.resolve()),'-m',str(a.model.resolve()),'-ngl','0','-ngld','0','-t','1','-c','256','-b','16','-ub','16','-np','1','--cache-ram','0','--no-cache-idle-slots','--ctx-checkpoints','32','--checkpoint-min-step','0','--jinja','--chat-template-file',str(template),'--port',str(self.port)]
+            if a.incall:
+                self.cmd[self.cmd.index('-b')+1] = '96'
+                self.cmd += ['--log-verbosity', '5']
             if spec:
                 self.cmd+=['--spec-type','draft-mtp','--spec-draft-n-max','3']
                 if a.draft:self.cmd+=['-md',str(a.draft.resolve())]
@@ -99,7 +106,11 @@ def main():
         for k,v in baseline.items():assert s.chat(k,False)[2]==v[2],('cold target parity',k)
     def ck(result,key,n):
         assert result[0]==n and result[2]==baseline[key][2],('result',key,n,result,baseline[key])
-    with Server('03-seed','semantic') as s: ck(s.chat('main'),'main',0);s.marks()
+    with Server('03-seed','semantic') as s:
+        ck(s.chat('main'),'main',0)
+        s.marks()
+        if a.incall:
+            assert re.search(r'in-call draft processed rows \[([1-9]\d*), \d+\)', s.logpath.read_text()), s.logpath
     # Branch/early must each get their own directory so the first branch does not rewrite tip.
     for c in ('branch','early','corrupt','absent'):
         shutil.copytree(root/'semantic',root/c)

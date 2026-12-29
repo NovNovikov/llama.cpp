@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //
-// Decodes a fixed token schedule on a qwen4exp (QSA) model and prints one hash over every logit it reads.
+// Decodes a fixed token schedule on a qwen4exp (QSA) model and prints one hash over the logits of every token.
 // Run it with LLAMA_QSA_COMPACT_INDEXER unset (off) and =1 (on): the hashes must match (tests/test-qsa-compact-indexer.sh).
 // The schedule is long enough that, with the switch on, the indexer scoring runs in chunks (the I32 pool range mask, the
 // chunked score / top-k / selection and their concat), first for one sequence, then for two sequences of a unified
@@ -31,9 +31,9 @@ struct runner {
     llama_batch batch;
     uint64_t hash = 1469598103934665603ull;
     int n_decode = 0;
-    std::vector<int> last; // batch row of the last token of each sequence
+    std::vector<int> last = {}; // batch row of the last token of each sequence
 
-    // one batch: n tokens of each listed sequence from pos[s]; hashes the logits of the last token of each sequence
+    // one batch: n tokens of each listed sequence from pos[s]; hashes the logits of every token
     bool decode(const std::vector<int> & seqs, std::vector<llama_pos> & pos, const std::vector<std::vector<llama_token>> & toks) {
         batch.n_tokens = 0;
         last.assign(seqs.size(), 0);
@@ -44,7 +44,7 @@ struct runner {
                 batch.pos[j]       = pos[k] + (llama_pos) i;
                 batch.n_seq_id[j]  = 1;
                 batch.seq_id[j][0] = seqs[k];
-                batch.logits[j]    = i + 1 == toks[k].size();
+                batch.logits[j]    = 1;
                 last[k] = j;
             }
         }
@@ -54,7 +54,9 @@ struct runner {
         n_decode++;
         for (size_t k = 0; k < seqs.size(); ++k) {
             pos[k] += (llama_pos) toks[k].size();
-            hash = fnv(hash, llama_get_logits_ith(ctx, last[k]), sizeof(float)*n_vocab);
+        }
+        for (int j = 0; j < batch.n_tokens; ++j) {
+            hash = fnv(hash, llama_get_logits_ith(ctx, j), sizeof(float)*n_vocab);
         }
         return true;
     }
@@ -71,11 +73,16 @@ struct runner {
     }
 };
 
+static uint32_t case_n_ubatch = 0; // 0: the default of run_case
+
 static bool run_case(llama_model * model, int n_seq, int n_prompt, uint64_t & hash, int & n_decode) {
     llama_context_params cp = llama_context_default_params();
     cp.n_ctx           = 16384;
     cp.n_batch         = 2048;
     cp.n_ubatch        = 2048;
+    if (case_n_ubatch) {
+        cp.n_ubatch = case_n_ubatch;
+    }
     cp.n_seq_max       = n_seq;
     cp.kv_unified      = true;
     cp.n_threads       = 4;
@@ -164,6 +171,23 @@ int main(int argc, char ** argv) {
     // one sequence with the whole prompt, then two sequences sharing every ubatch of a unified cache
     if (!run_case(model, 1, n_prompt, hash, n_decode) || !run_case(model, 2, n_prompt / 2, hash, n_decode)) {
         return 1;
+    }
+
+    // all-fit case: with the GGUF's own top-k every visible block fits, so a short prompt and its decode take the QSA all-fit
+    // bypass (LLAMA_QSA_ALLFIT_BYPASS, default on). LLAMA_QSA_COMPACT_INDEXER=1 must keep that graph: the scored graph rounds
+    // differently, which changed the greedy text on a 4090
+    {
+        llama_model_params mp_fit = llama_model_default_params();
+        // on a GPU build the whole model is offloaded, so the device all-fit graph runs; 16-token ubatches keep every
+        // prompt ubatch under LLAMA_QSA_ALLFIT_MAX_TOKENS (32), so the prompt takes all-fit too, not only the decode
+        mp_fit.n_gpu_layers = llama_supports_gpu_offload() ? 999 : 0;
+        llama_model * model_fit = llama_model_load_from_file(argv[1], mp_fit);
+        case_n_ubatch = 16;
+        if (!model_fit || !run_case(model_fit, 1, 256, hash, n_decode)) {
+            return 1;
+        }
+        case_n_ubatch = 0;
+        llama_model_free(model_fit);
     }
 
     printf("qsa-compact-indexer-test: n_decode=%d hash=%016" PRIx64 "\n", n_decode, hash);

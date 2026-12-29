@@ -2,10 +2,13 @@
 
 #include "llama-batch.h"
 #include "llama-graph.h"
+#include "llama-kv-cache-hot.h"
 #include "llama-kv-cells.h"
 #include "llama-memory.h"
 
 #include <cstdint>
+#include <memory>
+#include <set>
 #include <unordered_map>
 #include <vector>
 
@@ -31,6 +34,19 @@ struct llama_kv_resident_scope {
     ~llama_kv_resident_scope();
 };
 
+// [TAG_KVU_RESIDENT] while one is alive, a unified iSWA cache created on this thread sizes its SWA cells for the windows of n
+// sequences instead of n_seq_max (0 = off). More sequences may hold cells while their windows fit; when they do not, a ubatch
+// finds no slot and the caller parks one (llama-server --preempt-ram). llama_context sets it from cparams.n_seq_resident.
+struct llama_kv_seq_resident_scope {
+    explicit llama_kv_seq_resident_scope(uint32_t n);
+    ~llama_kv_seq_resident_scope();
+};
+
+uint32_t llama_kv_seq_resident_cap();
+
+// LLAMA_KVU_RESIDENT=0: n_seq_resident is ignored (the kill switch of the resident cap)
+bool llama_kvu_resident_enabled();
+
 //
 // llama_kv_cache
 //
@@ -49,6 +65,10 @@ struct llama_kv_cache_global_rows_scope {
 // cannot write all streams at once but can write one, or as LLAMA_KV_SET_ROWS_PER_STREAM says (for writers that must size
 // their cache for it before creating it)
 bool llama_kv_cache_writes_per_stream(ggml_backend_dev_t dev, ggml_type type, int64_t n_embd, int64_t kv_size, uint32_t n_stream);
+
+// cells a failed state read of this thread wanted (a sequence longer than the cache, or no free slot), 0 if none
+// the context uses it to grow a lent KV (LLAMA_KV_LEND) and read the state again
+extern thread_local uint32_t llama_kv_cache_restore_need;
 
 class llama_kv_cache : public llama_memory_i {
 public:
@@ -149,9 +169,18 @@ public:
         // a model can hold more than one cache, so the tensor names have to stay unique
                  const char *   name_tag = "",
         // lightning indexer keys are rotated with the indexer RoPE parameters
-                       bool   is_indexer = false);
+                       bool   is_indexer = false,
+        // keep the K/V of the filtered layers (all if filter_mmap is null) in a file in this dir, mapped to host memory
+                 const char *   mmap_dir = nullptr,
+        const layer_filter_cb & filter_mmap = nullptr);
 
     ~llama_kv_cache() = default;
+
+    // the K/V of layer il are in the file-backed host buffer
+    bool layer_in_file(int32_t il) const { return kv_file_layers.count(il) > 0; }
+
+    // t (or the tensor it views) is in a --kv-offload-dir file, also in a no-alloc load
+    static bool tensor_in_file(const ggml_tensor * t);
 
     //
     // llama_memory_i
@@ -179,28 +208,69 @@ public:
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
     void seq_keep(llama_seq_id seq_id)                                                          override;
+    void seq_wipe(llama_seq_id seq_id)                                                          override;
+    bool can_keep_batch() const                                                                 override;
+    bool seq_keep_batch(llama_seq_id seq_id, const int32_t * idxs, int32_t n_idxs)               override;
     void seq_add (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, llama_pos shift) override;
     void seq_div (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, int d) override;
 
     llama_pos seq_pos_min(llama_seq_id seq_id) const override;
     llama_pos seq_pos_max(llama_seq_id seq_id) const override;
+    llama_pos seq_window_start(llama_seq_id seq_id, llama_pos p_end) const override;
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
+
+    uint32_t n_layers_in_file() const override;
 
     // state write/load
 
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) override;
-    bool state_can_restore_range() const override { return true; }
+    // A KV window ties the stored row precision to physical blocks. Only whole restores preserve that layout.
+    bool state_can_restore_range() const override { return !hot; }
     void state_write_range(llama_io_write_i & io, llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_state_seq_flags flags = 0) const override;
 
     //
     // llama_kv_cache specific API
     //
 
+    // [TAG_DRAFT_WINDOW] a full cache gives up old cells of its longest sequences instead of refusing a batch, but not the first n_first
+    // tokens of a chat, which the attention keeps looking at. Sequences without a token in the last batches give up theirs first. Only for
+    // a draft context: the target checks every draft, so a lost cell costs accepted drafts at most. Nothing is masked, a cell stays
+    // visible until it is overwritten
+    void set_draft_window(uint32_t n_first) { draft_window = true; draft_first = n_first; }
+
     uint32_t get_size()     const;
+
+    // KV lend (LLAMA_KV_LEND): a larger copy of src (same layers, types and streams) takes its cells and K/V at the same
+    // cell indices, so the cell layout (and with it the attention over the cells) is the one an unlent cache would have;
+    // false if the caches differ in a way the copy does not handle
+    bool lend_copy_from(const llama_kv_cache & src);
+
+    // KV lend: whether lend_copy_from(src) would copy (it changes nothing when it would not), so a memory that grows
+    // two caches together (llama_memory_hybrid_idx: attention KV and indexer) can copy both or neither
+    bool lend_can_copy_from(const llama_kv_cache & src) const;
+
+    // KV lend: the first cell index from which the slot search finds every cell free without wrapping around, the
+    // largest over the streams of max(head, last used cell + 1)
+    uint32_t lend_extent() const;
+    // no device memory for more cells: sequences may share blocks of a cache with a window; false if there is nothing to change
+    bool lend_share_blocks();
+
+    // KV lend: a copy of the cells and setting them back; a cache made to share these cells (a Gemma4 assistant's view)
+    // resets them in its constructor, which is harmless only while they are empty
+    llama_kv_cells_vec lend_cells() const { return v_cells; }
+    void lend_set_cells(const llama_kv_cells_vec & cells) { v_cells = cells; }
+
     uint32_t get_n_seq_max() const;
+
+    // A full-size window cache (llama_context_params::swa_full): its owner cuts a sequence back to any position without asking what is
+    // left, so a cell outside the window must stay. The cache of the other layers has the same size and never gives a cell away, so it is
+    // full first. LLAMA_SWA_FULL_KEEP=0: such cells are overwritten and left out of saved states, as before
+    void set_swa_full(bool full);
+
     uint32_t get_n_stream() const;
+    uint32_t get_n_swa()    const { return n_swa; }
 
     bool get_has_shift() const;
 
@@ -214,6 +284,10 @@ public:
 
     // The stream holding seq_id's cells.
     uint32_t get_stream(llama_seq_id seq_id) const;
+
+    uint32_t window_seqs(uint32_t n_want) override;
+    bool window_stats(llama_memory_window_info & info) const override;
+    bool has_window() const { return hot != nullptr; } // --kv-window
 
     // state_read, plus the cells the restored tokens were placed in
     // a cache that mirrors another one (the qwen4exp indexer) must not search for its own cells: two searches agree only by luck
@@ -235,6 +309,17 @@ public:
 
     uint32_t get_n_kv(const slot_info & sinfo) const;
 
+    // LLAMA_KV_RANGE=1: the attention reads only the cells from the first to the last one that a token of the ubatch can see, not the cells of
+    // other sequences before and after them (an old chat in another slot of a unified cache). Off where a graph names cells by their index.
+    // place: also keep the cells of a chat together when it is stored (not in a sliding-window cache, its cells go around)
+    void set_kv_range(bool on, bool place) {
+        kv_range       = on && n_stream == 1 && !v_trans;
+        kv_range_place = kv_range && place && swa_type == LLAMA_SWA_TYPE_NONE;
+    }
+
+    // narrow the cells [0, n_kv) of get_n_kv() to [lo, lo + n_kv), lo and n_kv are multiples of the padding of n_kv
+    void get_kv_range(const llama_ubatch & ubatch, uint32_t & lo, uint32_t & n_kv) const;
+
     // active cell count when position p lives in physical cell p; 0 for any non-contiguous layout
     uint32_t get_n_kv_pos_contiguous(const slot_info & sinfo, const llama_ubatch & ubatch) const;
 
@@ -244,12 +329,17 @@ public:
     // TODO: allow slices with coupled sequences
     static uint32_t get_n_kv_slices(const llama_ubatch & ubatch);
 
+    // LLAMA_FA_UNIFIED_MASK=1: a simple split has a prompt-sized ubatch of several sequences that is one slice,
+    // re-split the batch equally so that the per-slice position mask applies (one sequence per slice)
+    static bool fa_unified_mask_resplit(const std::vector<llama_ubatch> & ubatches, uint32_t n_seq_max);
+
     // padded length of the longest cell list of the slices; 0 if kv_rows are not used (multiple streams)
     uint32_t get_n_kv_rows(const llama_ubatch & ubatch) const;
 
     // get views of the current state of the cache
-    ggml_tensor * get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
-    ggml_tensor * get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
+    // kv_lo: the first cell of the views, see get_kv_range
+    ggml_tensor * get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo, uint32_t kv_lo = 0) const;
+    ggml_tensor * get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo, uint32_t kv_lo = 0) const;
 
     ggml_tensor * get_k_scale(int32_t il) const;
     ggml_tensor * get_v_scale(int32_t il) const;
@@ -269,6 +359,10 @@ public:
     // find places for the provided ubatches in the cache, returns the slot infos
     // return empty vector on failure
     slot_info_vec_t prepare(const std::vector<llama_ubatch> & ubatches);
+
+    // [TAG_SWA_KEEP_DRAFT] call after prepare() of the first split: the number of rows for split_reset(.., n_rows_last) if the batch must
+    // be split again with the drafts last, so that no ubatch comes after them, else 0
+    uint32_t split_again();
 
     bool update(llama_context * lctx, bool do_shift, const stream_copy_info & sc_info);
 
@@ -294,6 +388,7 @@ public:
     void set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const;
 
     void set_input_k_shift(ggml_tensor * dst) const;
+    void set_input_k_shift_hot(ggml_tensor * dst, const std::vector<int32_t> * only) const;
 
     void set_input_attn_mask (const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const;
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
@@ -306,8 +401,9 @@ public:
     //   tail_idxs [kpool, n_tokens]        I32: cells of the token's own pool, the token's cell for the members it does not have yet
     void set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool_pos, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
             const llama_ubatch * ubatch, const slot_info & sinfo, uint32_t kpool, uint32_t n_kv) const;
-    void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
-    void set_input_cell_pos    (ggml_tensor * dst, const llama_ubatch * ubatch) const;
+    // kv_lo: the cell of the first column, see get_kv_range
+    void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent, uint32_t kv_lo = 0) const;
+    void set_input_cell_pos    (ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t kv_lo = 0) const;
 
     // idx(i, j) = i*(extent + 1) + rel; out-of-band cells map to the zero column `extent`
     void set_input_pos_rel_flat(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
@@ -328,6 +424,19 @@ public:
 
     // resident KV window: keep the pages of the cells written by the applied ubatch in device memory
     void kv_resident_update(const slot_info & sinfo);
+
+    // KV window (llama-kv-cache-hot.h): give the cells written by the applied ubatch a place in the pool
+    void hot_update(const slot_info & sinfo, uint32_t n_kv, const llama_ubatch & ubatch);
+    // worst case for the graph reservation
+    void hot_reserve();
+    // free cells for a saved state that keep its blocks, empty if there are none
+    slot_info hot_find_cells(uint32_t strm, const std::vector<uint32_t> & saved) const;
+    // the graph of the last ubatch failed: forget the sequences whose older tokens it was moving
+    void hot_failed(const llama_kv_hot_plan & plan);
+    slot_info hot_find_slot(const llama_ubatch & ubatch) const;
+    void hot_get_blocks(const std::vector<llama_seq_id> & seq_ids, std::vector<std::pair<llama_pos, uint32_t>> & res) const;
+    bool hot_shift_rest(llama_context * lctx);
+    const llama_kv_hot * get_hot() const { return hot.get(); }
 
 private:
     const llama_model & model;
@@ -388,8 +497,55 @@ private:
     // env: LLAMA_KV_CACHE_DEBUG
     int debug = 0;
 
+    // (batch index, cell) of every entry of the last applied ubatch of up to 64 tokens, see seq_keep_batch() and the tree mask
+    std::vector<std::pair<int32_t, uint32_t>> last_cells;
+
+    // [TAG_SWA_PURGE] cells that apply_ubatch() purged outside the slot of a ubatch, recorded while prepare() places ubatches on trial
+    struct swa_purge {
+        uint32_t              strm;
+        std::vector<uint32_t> idxs;
+        llama_kv_cells        cells;
+    };
+
+    bool                   swa_trial = false;
+    std::vector<swa_purge> swa_undo;
+
+    // [TAG_SWA_KEEP_DRAFT] first position in the batch of each sequence whose rows can be taken back, only set during prepare()
+    std::unordered_map<llama_seq_id, llama_pos> swa_keep_pos;
+
+    // the cells outside the window are not reused and are part of a saved state, see set_swa_full()
+    bool swa_full = false;
+
+    bool     swa_keep_failed = false; // the last prepare() had no room to keep these windows
+    uint32_t n_split_again   = 0;     // batches split a second time
+
+    slot_info_vec_t prepare_impl(const std::vector<llama_ubatch> & ubatches);
+
+    // [TAG_DRAFT_WINDOW] see set_draft_window()
+    bool     draft_window = false;
+    uint32_t draft_first  = 0;
+    uint64_t draft_clock  = 0;          // ubatches applied so far
+    std::vector<uint64_t> draft_used;   // [seq] draft_clock at its last token
+
+    // the most cells that each sequence of a full cache can keep so that the ubatch fits
+    std::vector<uint32_t> draft_window_levels(const llama_kv_cells & cells, const llama_ubatch & ubatch, uint32_t n_tokens) const;
+
     // this is the SWA type of the cache - not to be confused with the model SWA type
     const llama_swa_type swa_type = LLAMA_SWA_TYPE_NONE;
+
+    // K/V of the sparse attention layers in a file mapped to host memory (--kv-offload-dir)
+    struct kv_file_map {
+        void * addr = nullptr;
+        size_t size = 0;
+        int    fd   = -1;
+        ~kv_file_map();
+    };
+    std::unique_ptr<kv_file_map> kv_file;
+    std::set<int32_t>            kv_file_layers;
+
+    // [TAG_KVU_RESIDENT] prepare() also restores the cells apply_ubatch() purges outside the slot: only an SWA cache created under a
+    // resident cap (llama_kv_seq_resident_scope), whose SWA cells run out; any other cache keeps the code path as before
+    const bool keep_purged_swa = n_swa > 0 && swa_type != LLAMA_SWA_TYPE_NONE && llama_kv_seq_resident_cap() > 0 && llama_kvu_resident_enabled();
 
     // ggml contexts for the KV cache along with the allocated backend buffers:
     llama_memory_bufs ctxs_bufs;
@@ -429,9 +585,20 @@ private:
     // TODO: temporary until we refactor to be able to share the same cells between 2 kv caches [TAG_KV_CACHE_SHARE_CELLS]
     llama_kv_cache * other;
 
+    // see set_kv_range
+    bool kv_range       = false;
+    bool kv_range_place = false;
+
     std::shared_ptr<llama_kv_cells_vec> v_cells_impl;
 
     llama_kv_cells_vec & v_cells;
+
+    // KV window, shared with the caches that view the layers of this one; the plan is of this cache only
+    std::shared_ptr<llama_kv_hot> hot;
+    llama_kv_hot_plan             hot_plan;
+    uint32_t                      hot_id  = 0;
+    const char *                  hot_why = nullptr; // no window for this cache
+    void hot_init(uint32_t kv_size, bool offload, bool no_alloc);
 
     // maps from a sequence id to a stream id
     std::vector<uint32_t> seq_to_stream;
@@ -459,7 +626,7 @@ private:
 
     ggml_cgraph * build_graph_shift(
                llm_graph_result * res,
-                  llama_context * lctx) const;
+                  llama_context * lctx, const std::vector<int32_t> * hot_only = nullptr) const;
 
     struct cell_ranges_t {
         uint32_t strm;
@@ -469,6 +636,8 @@ private:
 
     void state_write_meta(llama_io_write_i & io, const cell_ranges_t & cr, llama_seq_id seq_id = -1) const;
     void state_write_data(llama_io_write_i & io, const cell_ranges_t & cr) const;
+    void state_write_data_hot(llama_io_write_i & io, const cell_ranges_t & cr) const;
+    bool state_read_data_hot (llama_io_read_i  & io, uint32_t strm, const slot_info & sinfo, uint32_t flags, uint32_t n_rot_k_ref, uint32_t n_rot_v_ref);
 
     // sinfo_in, when set, replaces the find_slot call: the cells are given by the caller
     bool state_read_meta(llama_io_read_i & io, uint32_t strm, uint32_t cell_count,       slot_info & sinfo, llama_seq_id dest_seq_id = -1, llama_state_seq_flags flags = 0, const slot_info * sinfo_in = nullptr);
@@ -521,8 +690,19 @@ public:
     //
 
     uint32_t get_n_kv() const;
+    uint32_t get_kv_lo() const { return kv_lo; } // the first of the n_kv cells, see llama_kv_cache::get_kv_range
     uint32_t get_n_kv_pos_contiguous() const;
     uint32_t get_n_kv_rows() const;
+
+    // the row list of a sliding-window cache of one sequence, for a step of n_tokens: 0 = none, because the cells of the window are not
+    // fewer than the ones a masked attention reads, or because the step is a prompt
+    uint32_t get_n_kv_rows_window(uint32_t n_tokens) const;
+
+    // recent cells are read from another place (--kv-window)
+    bool has_window() const { return kv->has_window(); }
+
+    // the input tensor with the lists of rows of this ubatch
+    void note_kv_rows(const ggml_tensor * rows) const;
     uint32_t get_size() const;
 
     ggml_type type_k() const;
@@ -606,6 +786,9 @@ private:
     // a heuristic, to avoid attending the full cache if it is not yet utilized
     // as the cache gets filled, the benefit from this heuristic disappears
     int32_t n_kv;
+
+    // see llama_kv_cache::get_kv_range
+    uint32_t kv_lo = 0;
 
     // see llama_kv_cache::get_n_kv_rows
     uint32_t n_kv_rows = 0;

@@ -2,6 +2,7 @@
 
 #include "llama.h"
 #include "common.h"
+#include "spec-tree.h"
 
 struct common_speculative;
 
@@ -39,6 +40,21 @@ std::vector<double> common_speculative_synth_rates_resolve(const common_params_s
 
 // return the conditional synthetic acceptance probabilities
 const std::vector<double> & common_speculative_get_synth_probs(const common_speculative * spec);
+
+// LLAMA_SPEC_LONG_ROWS=N (0 = off): the drafts longer than the model drafter's (n-gram copies, LLAMA_SPEC_EXTEND) share N rows
+// of a verify step over all chats. Without it every chat may verify its longest draft in the same step, and the context
+// keeps logits rows on the card for that: 4 chats x 65 rows x 1 to 2 MiB
+int32_t common_speculative_long_rows();
+
+// the draft length every chat can always verify: the model drafter's n_max, 0 without one
+int32_t common_speculative_n_max_base(const common_params_speculative * spec);
+
+// cut the draft lengths of a step so that what they have above n_base fits n_rows together: short ones stay, the others get
+// equal parts. Returns the rows left
+int32_t common_speculative_share_rows(std::vector<int32_t> & n_draft, int32_t n_base, int32_t n_rows);
+
+// the caller cut the draft of seq_id to n tokens after common_speculative_draft: the drafter judges its hit rate by that
+void common_speculative_cut(common_speculative * spec, llama_seq_id seq_id, int32_t n);
 
 common_params common_base_params_to_speculative(const common_params & params);
 
@@ -84,12 +100,31 @@ struct common_speculative_draft_params {
     // the target's temp and seed, read only when the drafter samples probabilistically
     float    temp = 1.0f;
     uint32_t seed = LLAMA_DEFAULT_SEED;
+
+    // most tokens a draft model (MTP, DFlash, DSpark, ...) drafts in this call, 0: none, -1: no limit. n-gram drafts keep their length
+    int32_t n_max_model = -1;
+
+    // set it to make draft-dflash2 draft a tree of common_draft_tree_n() nodes, result then holds the tokens of nodes 1..n-1
+    common_draft_tree * result_tree = nullptr;
+    // mean entropy of the target distribution over the last tokens, a feature of the tree policy
+    float entropy = 0.3f;
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);
 
 // optionally call once at the beginning of a new generation
 void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, const llama_tokens & prompt);
+
+// true for drafts of a model (MTP, DFlash, DSpark, ...), false for n-gram drafts
+bool common_speculative_is_model_draft(common_speculative_type type);
+
+// optionally call while a prompt is read: pos_end is the position after its last token (-1: not known). A drafter may then leave out
+// prompt tokens that its drafts hardly use (LLAMA_MTP_PROMPT_TAIL) or cannot see (LLAMA_DFLASH_PROMPT_TAIL). common_speculative_begin()
+// ends the prompt
+void common_speculative_set_prompt_end(common_speculative * spec, llama_seq_id seq_id, llama_pos pos_end);
+
+// return true when common_speculative_process() will read nothing of this batch from the target context
+bool common_speculative_batch_unread(const common_speculative * spec, const common_batch & batch);
 
 // return true if any drafter reads common_speculative_draft_params::prompt
 bool common_speculative_need_prompt(const common_speculative * spec);
@@ -101,6 +136,11 @@ bool common_speculative_process(common_speculative * spec, const common_batch & 
 // outputs later, so the caller can overlap it with host work: call common_speculative_sync before the target
 // context runs again (its outputs may still be read by the draft)
 bool common_speculative_process_async(common_speculative * spec, const common_batch & batch);
+
+// in-call checkpoints (LLAMA_SERVER_CKPT_INCALL): true when every implementation can process the last target batch in
+// segments, each as if the target call had been that segment alone (row0: its first row in the target batch)
+bool common_speculative_can_process_segments(const common_speculative * spec);
+bool common_speculative_process_segment(common_speculative * spec, const common_batch & batch, int32_t row0);
 
 // finish any work left in flight by common_speculative_process_async
 void common_speculative_sync(common_speculative * spec);
@@ -147,6 +187,8 @@ bool common_speculative_disk_restore(common_speculative * spec, llama_seq_id seq
 bool common_speculative_disk_rewind(common_speculative * spec, llama_seq_id seq_id, llama_pos pos_max,
                                    const std::vector<uint8_t> & data);
 void common_speculative_disk_clear(common_speculative * spec, llama_seq_id seq_id);
+// the sequence gets the cells of another chat without its state: nothing of the last chat may be left
+void common_speculative_clear_state(common_speculative * spec, llama_seq_id seq_id);
 
 // print statistics about the speculative decoding
 void common_speculative_print_stats(const common_speculative * spec);

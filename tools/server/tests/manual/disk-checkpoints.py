@@ -41,6 +41,11 @@ def main():
         bad = subprocess.run([str(a.server), flag.strip()], capture_output=True, text=True, timeout=5)
         assert bad.returncode != 0 and expected in bad.stderr+bad.stdout, (flag, bad.returncode, bad.stderr, bad.stdout)
 
+    conflicting = subprocess.run(
+        [str(a.server), '--slot-save-path', str(a.out), '--slot-save-auto', '--cache-disk', str(a.out)],
+        capture_output=True, text=True, timeout=5)
+    assert conflicting.returncode != 0 and 'cannot be used together' in conflicting.stderr + conflicting.stdout
+
     class Server:
         def __init__(self, label, directory, model='qwen35-dense.gguf', *, auto=True, extra=(), fmt='template.jinja'):
             self.logpath = a.out/(label+'.log'); self.label = label; self.directory = a.out/directory
@@ -171,6 +176,44 @@ def main():
         assert (158,'whole') in s.snapshots()
         assert (128,'whole') not in s.snapshots()
         if not a.donor_reference: assert foreign.read_bytes()==b'Studio data, not auto-cache'
+    if not a.donor_reference:
+        # Seed a genuine saved state of another model to simulate an older build's
+        # different fingerprint, then fill a shared directory's one-entry cap.
+        with Server('11b-old-namespace', 'shared-quota', extra=['--slot-save-max-count','1']) as s:
+            s.native(ids[:128])
+            s.await_snapshots([(128,'whole')])
+        prior = {p.name: p.read_bytes() for p in (a.out/'shared-quota').glob('auto-*')}
+        assert len(prior)==2, prior.keys()
+        with Server('11c-new-namespace', 'shared-quota', model='llama-dense.gguf',
+                    extra=['--slot-save-max-count','1']) as s:
+            assert s.native(ids[:160])[:2]==(0,160)
+        after = {p.name: p.read_bytes() for p in (a.out/'shared-quota').glob('auto-*')}
+        assert prior==after, (prior.keys(), after.keys())
+
+    if not a.donor_reference:
+        # A context shift compacts the token list without producing its cold KV.
+        # An explicit discard leaves room for the rest of the same generation,
+        # so the test can reconstruct the exact apparent shifted prefix.
+        shift_ids = [32 + (i % 50) for i in range(244)]
+        with Server('11d-context-shift', 'shifted', model='llama-dense.gguf',
+                    extra=['--context-shift']) as s:
+            shifted = s.request('/completion', {'prompt': shift_ids, 'n_predict': 40,
+                'temperature': 0, 'ignore_eos': True, 'n_keep': 4, 'n_discard': 70,
+                'cache_prompt': True, 'return_tokens': True, 'id_slot': 0})
+            assert len(shifted['tokens']) == 40, shifted
+            shift_marks = re.findall(r'slot context shift, n_keep = (\d+), n_left = \d+, n_discard = (\d+)', s.log())
+            assert len(shift_marks)==1, (shift_marks, s.logpath)
+            keep, discard = map(int, shift_marks[0])
+            tokens = shift_ids + shifted['tokens'][:-1]
+            apparent = tokens[:keep] + tokens[keep+discard:] + [45]
+        with Server('11e-shifted-restart', 'shifted', model='llama-dense.gguf',
+                    extra=['--context-shift']) as s:
+            a_shift = s.native(apparent)
+            assert a_shift[:2]==(0,len(apparent)), a_shift
+        with Server('11f-shifted-oracle', 'shifted-cold', model='llama-dense.gguf', auto=False,
+                    extra=['--context-shift']) as s:
+            assert s.native(apparent)==a_shift
+
     # Byte cap as distinct from entry cap. Keep the newest unit when an old
     # checkpoint would cross 1 MiB. Verify the total of all sidecar bytes too.
     with Server('12-byte-quota','byte-quota',model='llama-dense.gguf',extra=['--slot-save-max-mb','1']) as s:
@@ -179,8 +222,17 @@ def main():
             s.native(distinct)
             wanted=(172+i*10,'whole')
             deadline=time.monotonic()+3
+            total=1024*1024+1
             while time.monotonic()<deadline:
-                total=sum(f.stat().st_size for f in s.directory.iterdir() if f.is_file())
+                # The writer can rename a temporary or evict an old file
+                # between readdir and stat. Count the published units, then
+                # retry the measurement on a concurrent publication.
+                try:
+                    total=sum(f.stat().st_size for f in s.directory.glob('auto-*')
+                              if f.suffix in {'.bin', '.meta', '.logits'})
+                except FileNotFoundError:
+                    time.sleep(.05)
+                    continue
                 if wanted in s.snapshots() and total <= 1024*1024: break
                 time.sleep(.05)
             assert wanted in s.snapshots(),s.snapshots()

@@ -35,8 +35,10 @@
 #include <regex>
 #include <sstream>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #if defined(__APPLE__) && defined(__MACH__)
@@ -61,6 +63,7 @@
 
 #if defined(__linux__)
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <atomic>
 #include <cstdint>
 #include <mutex>
@@ -1041,7 +1044,7 @@ std::string wstring_to_utf8(const std::wstring & str) {
 }
 #endif
 
-void fs_write_atomic(const std::filesystem::path & path, const std::string & data) {
+void fs_write_atomic(const std::filesystem::path & path, const std::string & data, bool owner_only) {
     // a random suffix gives every writer its own temporary file, across processes and containers
     std::random_device rd;
     const uint64_t id = ((uint64_t) rd() << 32) | rd();
@@ -1055,6 +1058,17 @@ void fs_write_atomic(const std::filesystem::path & path, const std::string & dat
     }
 
     std::ofstream file(path_tmp, std::ios::binary);
+#if !defined(_WIN32)
+    if (owner_only && file.is_open()) {
+        // before the data is written, the rename keeps the permissions
+        std::filesystem::permissions(path_tmp, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write, ec);
+        if (ec) {
+            file.setstate(std::ios::failbit);
+        }
+    }
+#else
+    (void) owner_only;
+#endif
     file << data;
     file.close();
 
@@ -1125,7 +1139,7 @@ std::filesystem::path fs_get_cache_directory() {
     return cache_directory / "llama.cpp";
 }
 
-std::filesystem::path fs_get_config_directory() {
+static std::filesystem::path fs_get_config_root() {
     std::filesystem::path config_directory;
 #if defined(_WIN32)
     config_directory = common_get_env("APPDATA");
@@ -1138,7 +1152,31 @@ std::filesystem::path fs_get_config_directory() {
         config_directory = get_home_directory() / ".config";
     }
 #endif
-    return config_directory / "llama.cpp";
+    return config_directory;
+}
+
+std::filesystem::path fs_get_legacy_config_directory() {
+    return fs_get_config_root() / "llama.cpp";
+}
+
+std::filesystem::path fs_get_config_directory() {
+    return fs_get_config_root() / "llama";
+}
+
+std::filesystem::path fs_get_data_directory() {
+    std::filesystem::path data_directory = common_get_env("LLAMA_HOME");
+    if (!data_directory.empty()) {
+        return data_directory;
+    }
+#if defined(_WIN32)
+    data_directory = common_get_env("LOCALAPPDATA");
+    if (data_directory.empty()) {
+        throw std::runtime_error("Failed to find %LOCALAPPDATA% directory");
+    }
+    return data_directory / "llama";
+#else
+    return get_home_directory() / ".llama";
+#endif
 }
 
 std::filesystem::path fs_get_cache_file(const std::string & filename) {
@@ -1294,6 +1332,7 @@ static const std::map<common_decision_type, std::string> COMMON_DECISION_TYPE_NA
     { COMMON_DECISION_TYPE_LFM2_D1_OMNI,   "lfm2-d1-omni"  },
     { COMMON_DECISION_TYPE_GRANITE_SWITCH, "granite-switch"},
     { COMMON_DECISION_TYPE_H2O_LIGHTNING,  "h2o-lightning" },
+    { COMMON_DECISION_TYPE_NEMOTRON_DECISION, "nvidia-nemotron-decision" },
     { COMMON_DECISION_TYPE_MINICPM_OCR_JEV, "openbmb-minicpm-ocr-jev" },
     { COMMON_DECISION_TYPE_LFM3_D1,        "lfm3-d1"       },
     { COMMON_DECISION_TYPE_LFM3_D1_OMNI,   "lfm3-d1-omni"  },
@@ -1364,6 +1403,8 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
     if (exp_id >= 0 && gguf_get_kv_type(gguf_ctx.get(), exp_id) == GGUF_TYPE_UINT32) {
         info.n_expert = gguf_get_val_u32(gguf_ctx.get(), exp_id);
     }
+
+    info.is_enc_dec = gguf_find_key(gguf_ctx.get(), (arch + ".decoder_start_token_id").c_str()) >= 0;
 
     return info;
 }
@@ -1580,6 +1621,484 @@ static struct llama_model_params common_model_params_to_llama_impl(common_params
 static enum llama_load_mode common_moe_cache_load_mode(const common_params & params, enum llama_load_mode load_mode, int32_t n_gpu_layers, bool experts_on_host);
 static bool common_experts_on_offloaded_host(const common_params & params, const llama_model_tensor_buft_override * overrides, int32_t n_gpu_layers);
 
+void common_moe_cache_fit(common_params & params) {
+    if (!params.moe_cache_fit) {
+        return;
+    }
+    // once: a second load with the same params (e.g. the server after a sleep) keeps what was picked
+    params.moe_cache_fit = false;
+
+    if (params.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
+        LOG_WRN("%s: the MoE cache does not support tensor parallelism, nothing is changed\n", __func__);
+        return;
+    }
+
+    constexpr int64_t MiB = 1024*1024;
+    const ggml_log_level log_level = params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR;
+    const std::vector<std::string> paths = params.model.get_paths();
+    const auto & keep = params.moe_cache_fit_keep;
+
+    const bool has_draft = params.speculative.has_dft();
+    const bool spec_mtp  = std::find(params.speculative.types.begin(), params.speculative.types.end(),
+        COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+
+    // the memory that the model and its context need with the current params, without allocating it
+    // mem has one entry per device, then the host
+    struct measurement {
+        std::vector<ggml_backend_dev_t> devs;
+        common_device_memory_data_vec   mem;
+        uint32_t n_expert = 0;
+        // per device: what a draft context needs more if it cannot share the compute buffers of the main context, 0 if mem has it
+        std::vector<int64_t> dft_own;
+    };
+    // a context size that is not given: --fit gives each sequence the context that the model was trained with, see common_fit_params
+    // without --fit the sequences have it together, which is what a context of size 0 is measured with
+    uint32_t n_ctx_fit = 0; // not known before the first measurement
+    auto measure = [&](measurement & m) {
+        uint32_t n_gpu_layers = 0;
+        uint32_t n_skip       = 0;
+        uint32_t n_ctx_train  = 0;
+        try {
+            auto mparams = common_model_params_to_llama(params);
+            auto cparams = common_context_params_to_llama(params);
+            const uint32_t n_streams  = cparams.kv_unified ? 1 : std::max<uint32_t>(1, cparams.n_seq_max);
+            const bool     n_ctx_auto = params.fit_params && cparams.n_ctx == 0 && n_streams > 1;
+            if (n_ctx_auto) {
+                cparams.n_ctx = n_ctx_fit;
+            }
+            // a paired draft context is created with the main context as its ctx_other, which stays loaded for it
+            common_fit_loaded loaded_main;
+            common_fit_loaded * keep_main = (has_draft || spec_mtp) && params.speculative.draft.ctx_paired ? &loaded_main : nullptr;
+            m.mem = common_get_device_memory_data(paths, &mparams, &cparams, m.devs, n_gpu_layers, n_skip, n_ctx_train, m.n_expert, keep_main, log_level);
+            if (n_ctx_auto && n_ctx_fit == 0) {
+                n_ctx_fit     = (uint32_t) std::min<uint64_t>((uint64_t) n_ctx_train*n_streams, UINT32_MAX);
+                cparams.n_ctx = n_ctx_fit;
+                m.mem = common_get_device_memory_data(paths, &mparams, &cparams, m.devs, n_gpu_layers, n_skip, n_ctx_train, m.n_expert, keep_main, log_level);
+            }
+            m.dft_own.assign(m.devs.size(), 0);
+
+            // a draft model or an MTP context uses the same devices
+            if (has_draft || spec_mtp) {
+                common_params params_dft = common_base_params_to_speculative(params);
+                auto mparams_dft = common_model_params_to_llama(params_dft);
+                auto cparams_dft = common_context_params_to_llama(params_dft);
+                if (spec_mtp) {
+                    cparams_dft.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+                }
+                cparams_dft.n_rs_seq  = 0;
+                cparams_dft.n_ctx     = cparams.n_ctx != 0 ? cparams.n_ctx : n_ctx_train;
+                // the context of some draft models (e.g. DFlash) cannot be created without it
+                cparams_dft.ctx_other = loaded_main.ctx.get();
+
+                std::vector<ggml_backend_dev_t> devs_dft;
+                uint32_t n_expert_dft = 0;
+                const auto mem_dft = common_get_device_memory_data(params_dft.model.get_paths(), &mparams_dft, &cparams_dft, devs_dft,
+                    n_gpu_layers, n_skip, n_ctx_train, n_expert_dft, nullptr, log_level);
+                // it allocates its graphs in the compute buffers of the main context if the program pairs the two contexts,
+                // unless the cache keeps experts in them
+                const bool shared = params.speculative.draft.ctx_paired && devs_dft == m.devs &&
+                    m.mem.back().compute_shareable && mem_dft.back().compute_shareable;
+                for (size_t j = 0; j < devs_dft.size(); j++) {
+                    for (size_t i = 0; i < m.devs.size(); i++) {
+                        if (devs_dft[j] == m.devs[i]) {
+                            m.mem[i].model   += has_draft ? mem_dft[j].model : 0; // an MTP context runs on the weights of the main model
+                            m.mem[i].context += mem_dft[j].context;
+                            if (shared) {
+                                m.dft_own[i]     = (int64_t) std::min(m.mem[i].compute, mem_dft[j].compute);
+                                m.mem[i].compute = std::max(m.mem[i].compute, mem_dft[j].compute);
+                            } else {
+                                m.mem[i].compute += mem_dft[j].compute;
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (const std::exception & e) {
+            LOG_WRN("%s: failed to measure the memory use: %s\n", __func__, e.what());
+            return false;
+        }
+        return true;
+    };
+
+    auto margin = [&](size_t i) {
+        return (int64_t) params.fit_params_target[std::min(i, params.fit_params_target.size() - 1)];
+    };
+    auto used = [](const common_device_memory_data & d) {
+        return (int64_t) (d.model + d.context + d.compute);
+    };
+    // the host weights that a load reads into the RAM: tensors that are read on demand stay in the mapped file
+    auto host_weights = [](const measurement & m) {
+        return (int64_t) m.mem.back().model - (int64_t) m.mem.back().model_lazy;
+    };
+    // the part of the cache that device i gets, as llama_moe_cache splits its size: by --tensor-split if it is given,
+    // else by the memory that the device has free when the cache is created, after the model and the context
+    auto weight = [&](const measurement & m, size_t i) {
+        if (std::any_of(params.tensor_split, params.tensor_split + m.devs.size(), [](float x) { return x != 0.0f; })) {
+            return (double) std::max(params.tensor_split[i], 0.0f);
+        }
+        return (double) std::max<int64_t>(m.mem[i].free - (int64_t) (m.mem[i].model + m.mem[i].context), 1);
+    };
+    // what device i has left after the margin, and 64 MiB less so that --fit still sees the margin when the free memory moves a little
+    // the free memory of an integrated GPU is the RAM, which the host weights need too
+    // dft_own: a draft context does not share the compute buffers of the main context
+    auto room_dev = [&](const measurement & m, size_t i, bool dft_own = false) {
+        const auto & host = m.mem.back();
+        const int64_t shared = ggml_backend_dev_type(m.devs[i]) == GGML_BACKEND_DEVICE_TYPE_IGPU ? host_weights(m) + (int64_t) (host.context + host.compute) : 0;
+        return m.mem[i].free - used(m.mem[i]) - margin(i) - 64*MiB - shared - (dft_own ? m.dft_own[i] : 0);
+    };
+    // the largest cache that leaves this on every device, an estimate: a size is checked with the cache in place, see fits
+    auto room = [&](const measurement & m, bool dft_own = false) {
+        double sum = 0.0;
+        for (size_t i = 0; i < m.devs.size(); i++) {
+            sum += weight(m, i);
+        }
+        int64_t res = INT64_MAX;
+        for (size_t i = 0; i < m.devs.size(); i++) {
+            const int64_t r = room_dev(m, i, dft_own);
+            if (r <= 0) {
+                return r;
+            }
+            const double w = weight(m, i);
+            if (w > 0.0) {
+                res = std::min(res, (int64_t) std::min((double) r*sum/w, 1e18));
+            }
+        }
+        return res == INT64_MAX ? (int64_t) 0 : res;
+    };
+    // whether a measurement with the cache in place leaves the margin on every device
+    // it has the cache of each device as llama_moe_cache splits it, and the compute buffers of a draft context that cannot share those of the cache
+    auto fits = [&](const measurement & mc) {
+        for (size_t i = 0; i < mc.devs.size(); i++) {
+            if (room_dev(mc, i) < 0) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    auto & tbo = params.tensor_buft_overrides;
+    const bool   placement_user = !tbo.empty() && tbo[0].pattern != nullptr;
+    const size_t size_user      = params.moe_cache_size;
+
+    // the params as given, if no cache can be set up
+    const int32_t         n_ubatch_user     = params.n_ubatch;
+    const int32_t         n_batch_user      = params.n_batch;
+    const int32_t         n_ubatch_dft_user = params.speculative.draft.n_ubatch; // 0: the draft context has the ubatch of the main context
+    const llama_load_mode load_mode_user    = params.load_mode;
+    const float           cpu_share_user    = params.moe_cache_cpu_share;
+    const int32_t         threads_user[]    = { params.cpuparams.n_threads, params.cpuparams_batch.n_threads };
+    auto restore = [&]() {
+        if (!placement_user && !tbo.empty()) {
+            tbo[0] = { nullptr, nullptr };
+        }
+        params.moe_cache_size             = size_user;
+        params.n_ubatch                   = n_ubatch_user;
+        params.n_batch                    = n_batch_user;
+        params.speculative.draft.n_ubatch = n_ubatch_dft_user;
+        params.load_mode                  = load_mode_user;
+        params.moe_cache_cpu_share        = cpu_share_user;
+        params.cpuparams.n_threads        = threads_user[0];
+        params.cpuparams_batch.n_threads  = threads_user[1];
+    };
+
+    // without the cache first: what the model needs as it is
+    measurement m;
+    params.moe_cache_size = 0;
+    const bool measured = measure(m);
+    params.moe_cache_size = size_user;
+    if (!measured) {
+        return;
+    }
+    if (m.devs.empty() || m.n_expert == 0) {
+        LOG_WRN("%s: %s, nothing is changed\n", __func__, m.devs.empty() ? "no device to offload to" : "the model has no experts");
+        return;
+    }
+    const int64_t host_before = host_weights(m);
+
+    std::string line_placement = "kept as given";
+    if (!placement_user) {
+        bool fits = true;
+        int64_t free_sum = 0;
+        int64_t used_sum = 0;
+        for (size_t i = 0; i < m.devs.size(); i++) {
+            fits      = fits && room_dev(m, i) + 64*MiB >= 0;
+            free_sum += m.mem[i].free;
+            used_sum += used(m.mem[i]);
+        }
+        if (fits && size_user == 0) {
+            LOG_INF("%s: the model fits in the device memory (%" PRId64 " of %" PRId64 " MiB free), no experts are kept in the CPU and the MoE cache is not used\n",
+                __func__, used_sum/MiB, free_sum/MiB);
+            return;
+        }
+
+        // all the experts in the CPU, as -cmoe
+        if (tbo.size() < llama_max_tensor_buft_overrides()) {
+            tbo.resize(llama_max_tensor_buft_overrides(), { nullptr, nullptr });
+        }
+        tbo[0] = llm_ffn_exps_cpu_override();
+        params.moe_cache_size = 0;
+        const bool ok = measure(m);
+        params.moe_cache_size = size_user;
+        if (!ok || (room(m) <= 0 && size_user == 0)) {
+            restore();
+            LOG_WRN("%s: the model does not fit in the device memory without its experts either, nothing is changed\n", __func__);
+            return;
+        }
+        line_placement = string_format("all, as -cmoe (the model needs %" PRId64 " MiB, the devices have %" PRId64 " MiB free)", used_sum/MiB, free_sum/MiB);
+    }
+    const int64_t host_model   = host_weights(m);
+    const int64_t host_experts = placement_user ? host_model : host_model - host_before;
+
+    // ubatch: a prompt uploads the experts that it uses once per ubatch, so larger is faster, and the compute buffers of the devices grow with it
+    // devices that lend their compute buffers to the cache while only small ubatches run (see llama_moe_cache::borrow) lose no cache to them during generation:
+    // there the largest of 8192, 4096, 2048 and 1024 is taken that costs at most half of the room of the cache, and the batch size grows with it if it is not given
+    // on other devices: the batch size (at most 2048) or 1024, when it costs at most a quarter of the room of the cache
+    // a draft context has compute buffers of its own when the cache keeps experts in those of the main context, which is taken as given for the larger ubatches
+    // its ubatch does not grow with the one of the main context, unless it is given: it has no MoE cache, so it uploads no experts per ubatch,
+    // and its larger compute buffers would take memory from the cache of the main context
+    // a preset can set the ubatch and the batch size too
+    static const int32_t n_ubatch_default = common_params().n_ubatch;
+    static const int32_t n_batch_default  = common_params().n_batch;
+    // the ubatches of up to n_lent tokens keep experts in the compute buffers, 0 if a device does not lend its buffer or with more sequences than that
+    uint32_t n_lent = m.devs.empty() ? 0 : UINT32_MAX;
+    for (size_t i = 0; i < m.devs.size(); i++) {
+        n_lent = std::min(n_lent, m.mem[i].moe_borrow_n_tokens);
+    }
+    if ((uint32_t) std::max(params.n_parallel, 1) > n_lent) {
+        n_lent = 0;
+    }
+    // the size of the experts that the cache keeps in the compute buffers during generation with the current params
+    // measured with the cache in place, at the size that it has if a draft context shares the compute buffers: a smaller cache keeps at least as many layers there
+    measurement m_cache; // the last measurement with the cache in place, without one if there is none
+    auto measure_lent = [&](const measurement & m) {
+        m_cache = m;
+        if (n_lent == 0 || params.n_ubatch <= (int32_t) n_lent) {
+            return (int64_t) 0;
+        }
+        const int64_t size = size_user > 0 ? (int64_t) size_user : std::min(room(m) - 8*MiB, host_model);
+        if (size <= 0) {
+            return (int64_t) 0;
+        }
+        params.moe_cache_size = (size_t) size;
+        measurement mc;
+        const bool ok = measure(mc);
+        params.moe_cache_size = size_user;
+        if (!ok) {
+            return (int64_t) 0;
+        }
+        int64_t res = 0;
+        for (size_t i = 0; i < mc.devs.size(); i++) {
+            res += (int64_t) mc.mem[i].moe_borrow;
+        }
+        m_cache = mc;
+        return res;
+    };
+    int64_t lent = -1; // not measured
+    const bool    ubatch_fit = !keep.n_ubatch && params.n_ubatch == n_ubatch_default;
+    const int32_t b_base     = params.n_batch;
+    if (ubatch_fit) {
+        const int32_t ub_base   = params.n_ubatch;
+        // the draft context keeps this ubatch while the one of the main context is raised
+        // m is measured with it: a draft ubatch that is not given is the one of the main context
+        if ((has_draft || spec_mtp) && n_ubatch_dft_user == 0) {
+            params.speculative.draft.n_ubatch = ub_base;
+        }
+        if (std::any_of(m.dft_own.begin(), m.dft_own.end(), [](int64_t v) { return v > 0; })) {
+            lent = measure_lent(m);
+        }
+        const int64_t room_base = room(m, lent > 0);
+        // the batch size limits the ubatch, unless it can grow with it
+        const bool    b_free = n_lent > 0 && !keep.n_batch && b_base == n_batch_default;
+        const int32_t ub_max = b_free ? 8192 : n_lent > 0 ? b_base : std::min(b_base, (int32_t) 2048);
+        int32_t ub_prev = 0;
+        for (int32_t ub : { 8192, 4096, 2048, 1024 }) {
+            ub = std::min(ub, ub_max);
+            if (ub == ub_prev || ub <= ub_base || params.n_ubatch != ub_base || (params.n_ctx > 0 && ub > params.n_ctx)) {
+                continue;
+            }
+            ub_prev = ub;
+            params.n_ubatch       = ub;
+            params.n_batch        = std::max(b_base, ub);
+            params.moe_cache_size = 0;
+            measurement m_ub;
+            bool ok = measure(m_ub);
+            params.moe_cache_size = size_user;
+            if (ok && size_user > 0) {
+                // a size that is given: the ubatch has to leave the margin on every device with that cache in place
+                measurement mc_ub;
+                ok = measure(mc_ub) && fits(mc_ub);
+            } else if (ok) {
+                // the size follows the ubatch, it is checked with the cache in place below
+                const int64_t room_ub = room(m_ub, n_lent > 0);
+                ok = room_base - room_ub <= room_base/(n_lent > 0 ? 2 : 4);
+            }
+            if (ok) {
+                m    = m_ub;
+                lent = -1;
+            } else {
+                params.n_ubatch = ub_base;
+                params.n_batch  = b_base;
+            }
+        }
+        if (params.n_ubatch == ub_base) {
+            // not raised: the draft ubatch stays as given
+            params.speculative.draft.n_ubatch = n_ubatch_dft_user;
+        }
+    }
+    if (lent < 0) {
+        lent = measure_lent(m);
+    }
+
+    // load mode: the lookup within the graph and the fastest uploads need the host experts in pinned memory of the device (CUDA only)
+    bool cuda = true;
+    bool igpu = false;
+    for (ggml_backend_dev_t dev : m.devs) {
+        cuda = cuda && strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA") == 0;
+        igpu = igpu || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU;
+    }
+    const int64_t ram_avail = (int64_t) llama_get_memory_available();
+    const int64_t ram_need  = host_model + (int64_t) (m.mem.back().context + m.mem.back().compute);
+    std::string line_load = string_format("%s, kept as given", llama_load_mode_name(params.load_mode));
+    if (!keep.load_mode) {
+        if (cuda && !params.no_host && ram_avail > 0 && ram_need + 4096*MiB <= ram_avail) {
+            // without direct I/O the file stays in the page cache and the next load is fast, if the RAM holds it next to the pinned copy
+            params.load_mode = 2*ram_need + 4096*MiB <= ram_avail ? LLAMA_LOAD_MODE_NONE : LLAMA_LOAD_MODE_DIRECT_IO;
+            line_load = string_format("%s (%" PRId64 " MiB of host weights in pinned memory, %" PRId64 " MiB of RAM available)",
+                llama_load_mode_name(params.load_mode), host_model/MiB, ram_avail/MiB);
+        } else {
+            line_load = string_format("%s (%s)", llama_load_mode_name(params.load_mode),
+                !cuda ? "pinned host experts only help the CUDA backend" :
+                params.no_host ? "--no-host" : "the host weights + 4096 MiB do not fit in the available RAM");
+        }
+    }
+    const bool pinned = cuda && !params.no_host && (params.load_mode == LLAMA_LOAD_MODE_NONE ||
+        params.load_mode == LLAMA_LOAD_MODE_MLOCK || params.load_mode == LLAMA_LOAD_MODE_DIRECT_IO);
+
+    // CPU share: not chosen here, it stays 0. Whether the CPU helps with the misses depends on the machine (its RAM against the
+    // link to the device, what the calls of the host cost) and is not measured here: scripts/moe-cache-tune.py measures it
+    // the script is named while the cache holds less than half of the experts: with most of them cached a share only costs
+    // the compute buffers that are lent to the cache hold experts during generation too
+    const int64_t size_first = size_user > 0 ? (int64_t) size_user : std::min(room(m, lent > 0) - 8*MiB, host_model);
+    const double  cached     = host_experts > 0 ? std::min((double) (size_first + lent)/(double) host_experts, 1.0) : 1.0;
+    std::string line_share = string_format("%.2f, kept as given", (double) params.moe_cache_cpu_share);
+    bool tune_hint = false;
+    if (!keep.cpu_share) {
+        // not on an integrated GPU: the device copies the misses within the RAM, faster than the CPU computes them
+        // not with host experts that the RAM cannot hold: the CPU would read them from the file
+        tune_hint  = !igpu && cached < 0.5 && (pinned || (ram_avail > 0 && ram_need <= ram_avail));
+        line_share = string_format("%.2f (not measured on this machine)", (double) params.moe_cache_cpu_share);
+    }
+
+    // threads: the CPU share runs within the graph only if the threads leave 2 CPUs free
+    // decode runs on --threads; --threads-batch only matters for ubatches of 2 to 8 tokens
+    const int32_t n_cpu = (int32_t) std::thread::hardware_concurrency();
+    std::string line_threads = string_format("%d, batch %d (not changed)", params.cpuparams.n_threads, params.cpuparams_batch.n_threads);
+    if (params.moe_cache_cpu_share > 0.0f && pinned && m.devs.size() == 1 && n_cpu > 2) {
+        const int32_t limit = n_cpu - 2;
+        if (params.cpuparams.n_threads > limit && keep.threads) {
+            line_threads = string_format("%d, batch %d (kept as given, fewer than 2 of %d CPUs are free for a CPU share within the graph)",
+                params.cpuparams.n_threads, params.cpuparams_batch.n_threads, n_cpu);
+        } else {
+            bool changed = false;
+            if (params.cpuparams.n_threads > limit) {
+                params.cpuparams.n_threads = limit;
+                changed = true;
+            }
+            if (!keep.threads_batch && params.cpuparams_batch.n_threads > limit) {
+                params.cpuparams_batch.n_threads = limit;
+                changed = true;
+            }
+            line_threads = string_format("%d, batch %d (%s, 2 of %d CPUs stay free for the CPU share within the graph)",
+                params.cpuparams.n_threads, params.cpuparams_batch.n_threads, changed ? "lowered" : "not changed", n_cpu);
+        }
+    }
+
+    // cache size: what the devices have left, checked with the cache in place
+    std::string line_size = string_format("%zu, kept as given", (size_t) (size_user/MiB));
+    if (size_user == 0) {
+        // size_first is 8 MiB under the room: the state of the cache on the device is not part of its size
+        int64_t size = size_first;
+        bool    ok   = false;
+        bool    used_cache = true;
+        for (int i = 0; i < 8 && size > 0 && !ok; i++) {
+            params.moe_cache_size = (size_t) size;
+            measurement mc;
+            if (!measure(mc)) {
+                break;
+            }
+            m_cache = mc;
+            // the device that is short lowers the size by its part of the cache
+            double scale = 1.0;
+            int64_t cache = 0;
+            for (size_t id = 0; id < mc.devs.size(); id++) {
+                const int64_t cache_dev = (int64_t) mc.mem[id].context - (int64_t) m.mem[id].context;
+                const int64_t deficit   = -room_dev(mc, id);
+                cache += cache_dev;
+                if (deficit > 0) {
+                    scale = std::min(scale, cache_dev > deficit ? (double) (cache_dev - deficit)/(double) cache_dev : 0.0);
+                }
+            }
+            used_cache = cache > 0;
+            ok         = used_cache && scale == 1.0;
+            if (!ok) {
+                // reduce more on each retry until the cache fits: it has whole slots, only a sufficiently large reduction frees one
+                size = used_cache ? (int64_t) ((double) size*scale) - ((8*MiB) << i) : 0;
+            }
+        }
+        if (!ok) {
+            restore();
+            LOG_WRN("%s: %s, nothing is changed\n", __func__,
+                used_cache ? "the devices have no room for a MoE cache" : "no layer keeps all of its experts in the CPU");
+            return;
+        }
+        params.moe_cache_size = (size_t) size;
+        if (m.devs.size() == 1) {
+            const auto & d = m.mem[0];
+            line_size = string_format("%" PRId64 " (%" PRId64 " free - %" PRId64 " model - %" PRId64 " context - %" PRId64 " compute - %" PRId64 " margin - 72, at most the %" PRId64 " MiB of host weights)",
+                size/MiB, d.free/MiB, (int64_t) d.model/MiB, (int64_t) d.context/MiB, (int64_t) m_cache.mem[0].compute/MiB, margin(0)/MiB, host_model/MiB);
+        } else {
+            line_size = string_format("%" PRId64 " (what %zu devices have free after the model, the context, the compute buffers and the margins)", size/MiB, m.devs.size());
+        }
+    }
+
+    const bool  ub_dft_kept = params.speculative.draft.n_ubatch != n_ubatch_dft_user;
+    std::string line_ubatch = string_format("%d, kept as given", params.n_ubatch);
+    if (ubatch_fit) {
+        int64_t compute    = 0;
+        int64_t experts    = 0;
+        bool    dft_shared = false;
+        for (size_t i = 0; i < m_cache.devs.size(); i++) {
+            compute   += (int64_t) m_cache.mem[i].compute;
+            experts   += (int64_t) m_cache.mem[i].moe_borrow;
+            dft_shared = dft_shared || m_cache.dft_own[i] > 0;
+        }
+        line_ubatch = string_format("%d%s%s (%" PRId64 " MiB of compute buffers on the devices%s%s)", params.n_ubatch,
+            params.n_batch != b_base ? string_format(", with --batch-size %d", params.n_batch).c_str() : "",
+            ub_dft_kept ? string_format(", the draft context keeps %d", params.speculative.draft.n_ubatch).c_str() : "", compute/MiB,
+            dft_shared ? ", shared with the draft context" : "",
+            experts > 0 ? string_format(", the cache keeps %" PRId64 " MiB of experts in them during generation", experts/MiB).c_str() : "");
+    }
+
+    LOG_INF("%s: MoE cache arguments, %" PRId64 " MiB of %s in the CPU:\n", __func__, host_experts/MiB, placement_user ? "weights" : "experts");
+    LOG_INF("%s:   experts in the CPU     : %s\n", __func__, line_placement.c_str());
+    LOG_INF("%s:   --ubatch-size          : %s\n", __func__, line_ubatch.c_str());
+    LOG_INF("%s:   --load-mode            : %s\n", __func__, line_load.c_str());
+    LOG_INF("%s:   --moe-cache-cpu-share  : %s\n", __func__, line_share.c_str());
+    LOG_INF("%s:   --threads              : %s\n", __func__, line_threads.c_str());
+    LOG_INF("%s:   --moe-cache-mib        : %s\n", __func__, line_size.c_str());
+    LOG_INF("%s: same as: %s--moe-cache-mib %zu --moe-cache-cpu-share %.2f -lm %s -t %d -tb %d -ub %d%s%s\n", __func__, placement_user ? "" : "-cmoe ",
+        (size_t) (params.moe_cache_size/MiB), (double) params.moe_cache_cpu_share, llama_load_mode_name(params.load_mode),
+        params.cpuparams.n_threads, params.cpuparams_batch.n_threads, params.n_ubatch,
+        params.n_batch != n_batch_user ? string_format(" -b %d", params.n_batch).c_str() : "",
+        ub_dft_kept ? string_format(" --spec-draft-n-ubatch %d", params.speculative.draft.n_ubatch).c_str() : "");
+    if (tune_hint) {
+        const double part = host_experts > 0 ? (double) ((int64_t) params.moe_cache_size + std::max<int64_t>(lent, 0))/(double) host_experts : 1.0;
+        LOG_INF("%s: the cache holds %.0f%% of the %s in the CPU: --moe-cache-cpu-share may be faster on this machine, "
+                "scripts/moe-cache-tune.py measures it (see docs/moe-cache.md)\n",
+                __func__, 100.0*std::min(part, 1.0), placement_user ? "weights" : "experts");
+    }
+}
+
 void common_fit_apply(common_params & params, llama_model_params & mparams, llama_context_params & cparams) {
     if (!params.fit_params) {
         return;
@@ -1614,19 +2133,12 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         cparams_dft.n_ubatch = n_ubatch_dft;
     }
 
-    static const bool share_compute_env = []() {
-        const char * env = getenv("LLAMA_SHARE_COMPUTE_BUFFERS");
-        return env != nullptr && strcmp(env, "1") == 0;
-    }();
-    const bool shares_compute = share_compute_env && params.speculative.draft.devices.empty();
-
     const common_fit_extra_model extra = {
-        /*.paths_model  =*/ params_dft.model.get_paths(),
-        /*.mparams      =*/ &mparams_dft,
-        /*.cparams      =*/ &cparams_dft,
-        /*.shares_model =*/ !has_draft, // an MTP context runs on the weights of the main model
-        /*.backend_sampling =*/ true,
-        /*.shares_compute   =*/ shares_compute,
+        /*.paths_model    =*/ params_dft.model.get_paths(),
+        /*.mparams        =*/ &mparams_dft,
+        /*.cparams        =*/ &cparams_dft,
+        /*.shares_model   =*/ !has_draft, // an MTP context runs on the weights of the main model
+        /*.shares_compute =*/ params.speculative.draft.ctx_paired,
     };
 
     const common_params_fit_status status = common_fit_params(params.model.get_paths(), &mparams, &cparams,
@@ -1731,6 +2243,32 @@ static void common_fit_one_less_pass(const Params & params, const llama_model * 
 // LLAMA_MOE_LAYER_MAJOR_BATCH (default 4096, 0 keeps n_batch) when n_ubatch divides it, so the outputs do not change; the context
 // keeps the device memory a group needs out of the MoE cache. LLAMA_MOE_LAYER_MAJOR=0, LLAMA_MOE_LAYER_MAJOR_SERVER=0, embeddings, or a model split over
 // several GPUs keep n_batch.
+// LLAMA_MOE_LAYER_MAJOR_STRIDE: =1 engages for NemoChonk models only (general.architecture of the model file), =all for any model
+static bool common_lm_stride_enabled(const common_params & params) {
+    const char * e = getenv("LLAMA_MOE_LAYER_MAJOR_STRIDE");
+    if (e == nullptr) {
+        return false;
+    }
+    if (strcmp(e, "all") == 0) {
+        return true;
+    }
+    if (strcmp(e, "1") != 0 || params.model.path.empty()) {
+        return false;
+    }
+    gguf_init_params gp = { /*.no_alloc =*/ true, /*.ctx =*/ nullptr };
+    gguf_context * gctx = gguf_init_from_file(params.model.path.c_str(), gp);
+    if (gctx == nullptr) {
+        return false;
+    }
+    const int64_t kid = gguf_find_key(gctx, "general.architecture");
+    const bool ok = kid >= 0 && gguf_get_kv_type(gctx, kid) == GGUF_TYPE_STRING && strcmp(gguf_get_val_str(gctx, kid), "nemochonk") == 0;
+    gguf_free(gctx);
+    if (!ok) {
+        LOG_INF("%s: LLAMA_MOE_LAYER_MAJOR_STRIDE=1 applies to NemoChonk models only (=all for any model), kept off\n", __func__);
+    }
+    return ok;
+}
+
 static void common_fit_apply_lm_batch(common_params & params, const llama_model_params & mparams, llama_context_params & cparams) {
     if (cparams.moe_cache_size == 0 || params.embedding) {
         return;
@@ -1760,6 +2298,27 @@ static void common_fit_apply_lm_batch(common_params & params, const llama_model_
     // a multiple of the old n_batch, which n_ubatch divides: the ubatch boundaries of a prompt stay where they were, so the
     // outputs stay bit-identical (e.g. -b 2048 -ub 1536 is kept, -b 1792 -ub 896 grows to 3584)
     const int32_t n_batch_old = params.n_batch;
+    // already split by a stride (see below): keep it
+    if (params.n_ubatch_stride > 0) {
+        return;
+    }
+    // LLAMA_MOE_LAYER_MAJOR_STRIDE=1 (NemoChonk models only; =all for any model): when n_ubatch does not divide n_batch
+    // (Studio's -b 2048 -ub 1536 NemoChonk plan) grow n_batch all the same and split each one-sequence batch in pieces of the old
+    // n_batch (llama_batch_allocr::set_ubatch_stride), so the ubatches stay 1536, 512, 1536, 512, ... and the outputs bit-identical,
+    // while a layer-major group spans several old batches (one expert sweep for up to LLAMA_MOE_LAYER_MAJOR_BATCH tokens instead of
+    // two per 2048). Unset or 0: n_batch is kept, as before.
+    if (n_batch_old > 0 && params.n_ubatch > 0 && n_batch_old % params.n_ubatch != 0 && common_lm_stride_enabled(params)) {
+        const int32_t n_batch_s = n_batch - n_batch % n_batch_old;
+        if (n_batch_s > n_batch_old && n_batch_s >= 2*params.n_ubatch) {
+            params.n_batch          = n_batch_s;
+            cparams.n_batch         = (uint32_t) n_batch_s;
+            params.n_ubatch_stride  = n_batch_old;
+            cparams.n_ubatch_stride = (uint32_t) n_batch_old;
+            LOG_INF("%s: MoE cache: ubatches split as in batches of %d tokens (LLAMA_MOE_LAYER_MAJOR_STRIDE)\n", __func__, n_batch_old);
+            LOG_INF("%s: MoE cache: n_batch = %d for layer-major prompts (LLAMA_MOE_LAYER_MAJOR_BATCH=0 keeps it)\n", __func__, n_batch_s);
+        }
+        return;
+    }
     if (n_batch_old <= 0 || params.n_ubatch <= 0 || n_batch_old % params.n_ubatch != 0) {
         return;
     }
@@ -1774,6 +2333,8 @@ static void common_fit_apply_lm_batch(common_params & params, const llama_model_
 
 common_init_result::common_init_result(common_params & params, bool model_only) :
     pimpl(new impl{}) {
+    common_moe_cache_fit(params);
+
     // with --fit the MoE cache load mode is decided after the fit has placed the experts
     auto mparams = common_model_params_to_llama_impl(params, params.fit_params);
     auto cparams = common_context_params_to_llama(params);
@@ -1819,6 +2380,11 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         return;
     }
 
+    // common_fit_one_less_pass calls it without `loaded`, and compiles to nothing for a function it cannot call that way
+    const auto common_get_device_memory_data = [](const std::vector<std::string> & paths, const llama_model_params * mp, const llama_context_params * cp,
+            std::vector<ggml_backend_dev_t> & devs, uint32_t & ngl, uint32_t & ngl_skip, uint32_t & n_ctx_train, uint32_t & n_expert, ggml_log_level log_level) {
+        return ::common_get_device_memory_data(paths, mp, cp, devs, ngl, ngl_skip, n_ctx_train, n_expert, nullptr, log_level);
+    };
     common_fit_one_less_pass(params, model, mparams, cparams, common_get_device_memory_data);
 
     const llama_vocab * vocab = llama_model_get_vocab(model);
@@ -1846,7 +2412,7 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
 
     // 0 is n_batch
     if ((decision_type == COMMON_DECISION_TYPE_LFM3_D1 || decision_type == COMMON_DECISION_TYPE_LFM3_D1_OMNI) && cparams.n_outputs_max != 0) {
-        cparams.n_outputs_max = std::max(cparams.n_outputs_max, (uint32_t) COMMON_DECISION_LFM3_D1_SET_SIZE);
+        cparams.n_outputs_max = std::max(cparams.n_outputs_max, (uint32_t) COMMON_DECISION_LFM3_D1_MAX_OUTPUTS);
     }
 
     if (llama_model_classifier_free_guidance(model)) {
@@ -1964,10 +2530,24 @@ static void common_batch_set_zero_state(common_batch & batch, const llama_model 
     if (llama_model_dflash_variant(model) == LLAMA_DFLASH_VARIANT_DSPARK_INKLING2) {
         return;
     }
-    zeros.assign(llama_model_n_embd_out(model), 0.0f);
+    zeros.assign(llama_model_n_embd_nextn(model), 0.0f);
     for (int32_t i = 0; i < batch.size(); ++i) {
         batch.set_embd_state(i, { zeros.data(), 1, zeros.size() });
     }
+}
+
+// The Vulkan backend builds a kernel when a step first needs it, and a step of one token has other kernels than one of 2 to 8:
+// warm up with both, or the first answer waits for the ones that are missing (1 to 4 s when the driver does not know them).
+static bool common_warmup_both_widths(const common_params & params) {
+    const char * env = getenv("GGML_VK_PREPARE_KERNELS");
+    ggml_backend_reg_t reg = ggml_backend_reg_by_name("Vulkan");
+    // devices that the user chose (a null entry ends the list, --device none has no other): one of them must be of Vulkan
+    if (!params.devices.empty() && std::none_of(params.devices.begin(), params.devices.end(), [reg](ggml_backend_dev_t dev) {
+                return dev != nullptr && ggml_backend_dev_backend_reg(dev) == reg; })) {
+        return false;
+    }
+    return (env == nullptr || atoi(env) != 0) && params.n_gpu_layers != 0 && params.n_batch >= 2 && params.n_ubatch >= 2 &&
+        reg != nullptr && ggml_backend_reg_dev_count(reg) > 0;
 }
 
 common_init_result_ptr common_init_from_params(common_params & params, bool model_only) {
@@ -2079,6 +2659,13 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
             std::vector<float> zeros;
             common_batch_set_zero_state(batch, model, zeros);
             llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+
+            if (common_warmup_both_widths(params) && tmp.size() <= 2) {
+                tmp.resize(tmp.size() == 1 ? 2 : 1, tmp[0]);
+                common_batch other = common_batch_get_one(lctx, tmp);
+                common_batch_set_zero_state(other, model, zeros);
+                llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, other.get());
+            }
         }
         llama_memory_clear(llama_get_memory(lctx), true);
         llama_synchronize(lctx);
@@ -2198,6 +2785,23 @@ void common_memory::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) cons
     }
 }
 
+bool common_memory::try_seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) const {
+    bool res = llama_memory_seq_rm(llama_get_memory(ctx_tgt), seq_id, p0, p1);
+    if (ctx_dft) {
+        res = llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, p0, p1) && res;
+    }
+    return res;
+}
+
+void common_memory::seq_wipe(llama_seq_id seq_id) const {
+    for (llama_context * ctx : { ctx_tgt, ctx_dft }) {
+        if (ctx) {
+            llama_synchronize(ctx);
+            llama_memory_seq_wipe(llama_get_memory(ctx), seq_id);
+        }
+    }
+}
+
 void common_memory::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) const {
     common_context_seq_cp(ctx_tgt, seq_id_src, seq_id_dst, p0, p1);
     if (ctx_dft) {
@@ -2209,6 +2813,14 @@ void common_memory::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, lla
     common_context_seq_add(ctx_tgt, seq_id, p0, p1, delta);
     if (ctx_dft) {
         common_context_seq_add(ctx_dft, seq_id, p0, p1, delta);
+    }
+}
+
+void common_memory::seq_keep_batch(llama_seq_id seq_id, const std::vector<int32_t> & idxs) const {
+    for (auto * ctx : { ctx_tgt, ctx_dft }) {
+        if (ctx && !llama_memory_seq_keep_batch(llama_get_memory(ctx), seq_id, idxs.data(), (int32_t) idxs.size())) {
+            GGML_ABORT("%s: failed to commit a draft tree of sequence %d\n", __func__, seq_id);
+        }
     }
 }
 
@@ -2624,7 +3236,16 @@ struct llama_context_params common_context_params_to_llama(const common_params &
 
     cparams.moe_cache_size      = params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
+    cparams.n_ubatch_stride     = (uint32_t) std::max(0, params.n_ubatch_stride);
     cparams.kv_resident         = (uint32_t) params.kv_resident;
+    // [TAG_KVU_RESIDENT] only llama-server with --preempt-ram keeps the other sequences out of the cache
+    cparams.n_seq_resident      = params.kv_unified && params.preempt_ram_mib != 0 ? (uint32_t) std::max(0, params.n_seq_resident) : 0;
+
+    cparams.kv_offload_dir = params.kv_offload_dir.empty() ? nullptr : params.kv_offload_dir.c_str();
+    cparams.kv_window           = params.kv_window;
+    cparams.kv_sinks            = (uint32_t) params.kv_sinks;
+    cparams.kv_window_slots     = (uint32_t) params.kv_window_slots;
+    cparams.type_kv_window      = params.type_kv_window;
 
     return cparams;
 }
@@ -3095,7 +3716,7 @@ bool common_batch::set_output(int32_t idx, bool value) {
 }
 
 bool common_batch::set_embd(int32_t idx, llama_embd embd) {
-    if (idx < 0 || idx >= size() || tokens[idx].embd.data != nullptr) {
+    if (idx < 0 || idx >= size() || tokens[idx].embd.data != nullptr || tokens[idx].source) {
         return false;
     }
     tokens[idx].embd = embd;
@@ -3127,6 +3748,13 @@ int32_t common_batch::add_embd(llama_embd embd, const llama_pos * pos, llama_seq
     return size() - 1;
 }
 
+int32_t common_batch::add_embd(const embd_source & source, int32_t row, size_t width, const llama_pos * pos, llama_seq_id seq_id, bool output) {
+    const int32_t idx = add_embd({ nullptr, 1, width }, pos, seq_id, output);
+    tokens[idx].source = &source;
+    tokens[idx].source_row = row;
+    return idx;
+}
+
 int32_t common_batch::add_embd_row(int32_t row, const llama_pos * pos, llama_seq_id seq_id, bool output) {
     token t = { LLAMA_TOKEN_NULL, { 0, 0, 0, 0 }, seq_id, output, { nullptr, 0, 0 }, { nullptr, 0, 0 }, {} };
     t.embd_row = row;
@@ -3144,6 +3772,7 @@ llama_batch_ext * common_batch::get_sub_batch(int32_t off, int32_t n) {
     llama_batch_ext * res = batch.get();
     llama_batch_ext_clear(res);
 
+    int32_t transferred = off;
     for (int32_t i = off; i < off + n; ++i) {
         const token & t = tokens[i];
 
@@ -3156,6 +3785,18 @@ llama_batch_ext * common_batch::get_sub_batch(int32_t off, int32_t n) {
             llama_batch_ext_set_pos(res, idx, t.pos.data());
             if (t.embd.data && !llama_batch_ext_set_embd_token(res, idx, t.embd)) {
                 GGML_ABORT("%s: failed to set the embedding of token %d at index %d\n", __func__, t.id, i);
+            }
+        } else if (t.source) {
+            idx = i - off;
+            if (i >= transferred) {
+                transferred = i + 1;
+                while (transferred < off + n && tokens[transferred].source == t.source &&
+                        tokens[transferred].seq_id == t.seq_id && tokens[transferred].source_row == t.source_row + (transferred - i)) {
+                    ++transferred;
+                }
+                if (t.source->transfer(res, t.seq_id, t.source_row, transferred - i) != idx) {
+                    throw std::runtime_error("failed to transfer embedding rows");
+                }
             }
         } else if (t.embd_row >= 0) {
             idx = llama_batch_ext_add_embd_row(res, t.seq_id, t.embd_row);
@@ -3191,6 +3832,9 @@ llama_batch_ext * common_batch::get_sub_batch(int32_t off, int32_t n) {
         }
         if (t.attn_scope != 0 && !llama_batch_ext_set_attn_scope(res, idx, t.attn_scope)) {
             GGML_ABORT("%s: failed to set the attention scope of the entry at index %d\n", __func__, i);
+        }
+        if (t.tree_parent >= 0 && !(t.tree_parent >= off && llama_batch_ext_set_tree_parent(res, idx, t.tree_parent - off))) {
+            GGML_ABORT("%s: failed to set the tree parent of the entry at index %d\n", __func__, i);
         }
     }
 
@@ -3290,28 +3934,57 @@ static constexpr size_t COMMON_STATE_HUGE_ALIGN = size_t(2) << 20;
 
 // a fault in a MADV_HUGEPAGE range reclaims and compacts memory inline when THP defrag is "always", "madvise" or
 // "defer+madvise"; on a host whose RAM is mostly page cache that stalls each new buffer for up to seconds
-static bool common_state_thp_defrag_inline() {
-    static const bool inline_defrag = [] {
+static const std::string & common_state_thp_defrag() {
+    static const std::string mode = [] {
         std::ifstream f("/sys/kernel/mm/transparent_hugepage/defrag");
         std::string line;
         if (!f || !std::getline(f, line)) {
-            return true;
+            return std::string();
         }
         const size_t l = line.find('[');
         const size_t r = line.find(']', l);
-        if (l == std::string::npos || r == std::string::npos) {
-            return true;
-        }
-        const std::string mode = line.substr(l + 1, r - l - 1);
-        return mode != "defer" && mode != "never";
+        return l == std::string::npos || r == std::string::npos ? std::string() : line.substr(l + 1, r - l - 1);
     }();
-    return inline_defrag;
+    return mode;
+}
+
+static bool common_state_thp_defrag_inline() {
+    return common_state_thp_defrag() != "defer" && common_state_thp_defrag() != "never";
+}
+
+// here also a buffer that did not ask for huge pages waits for them
+static bool common_state_thp_defrag_always() {
+    return common_state_thp_defrag() == "always";
+}
+
+// LLAMA_STATE_BUDDYINFO: another file instead of it, for tests
+static const char * common_state_buddyinfo_path() {
+    const char * env = getenv("LLAMA_STATE_BUDDYINFO");
+    return env ? env : "/proc/buddyinfo";
+}
+
+// threads that make the pages of a fresh state buffer before the copy (default: up to 4)
+// 0: the copy faults them in, and huge pages are asked for also where nobody knows if there are free ones. That is the default where
+// /proc/buddyinfo cannot be read, as containers often have it: with small pages checkpoints of 70 to 80 MiB took 3 to 6 ms longer there.
+// LLAMA_STATE_POPULATE=4 there: huge pages only while much memory is free, so no stall of seconds by a compaction
+static int common_state_populate_threads() {
+    static const int n = [] {
+        const char * env = getenv("LLAMA_STATE_POPULATE");
+        if (env == nullptr) {
+            std::ifstream f(common_state_buddyinfo_path());
+            if (!f || f.peek() == std::ifstream::traits_type::eof()) {
+                return 0;
+            }
+        }
+        return env ? std::max(0, atoi(env)) : std::max(1, std::min(4, (int) std::thread::hardware_concurrency() / 2));
+    }();
+    return n;
 }
 
 // bytes free in blocks of 2 MiB or more, i.e. huge pages the kernel can hand out without reclaim or compaction
 // SIZE_MAX if /proc/buddyinfo cannot be read (containers often deny it)
 static size_t common_state_free_huge_bytes() {
-    std::ifstream f("/proc/buddyinfo");
+    std::ifstream f(common_state_buddyinfo_path());
     std::string line;
     if (!f || f.peek() == std::ifstream::traits_type::eof()) {
         return SIZE_MAX;
@@ -3336,6 +4009,18 @@ static size_t common_state_free_huge_bytes() {
     return total;
 }
 
+// a line of /proc/meminfo in bytes, e.g. "MemAvailable:", SIZE_MAX if it cannot be read
+static size_t common_state_meminfo(const std::string & key) {
+    std::ifstream f("/proc/meminfo");
+    std::string line;
+    while (f && std::getline(f, line)) {
+        if (line.rfind(key, 0) == 0) {
+            return (size_t) std::strtoull(line.c_str() + key.size(), nullptr, 10) << 10;
+        }
+    }
+    return SIZE_MAX;
+}
+
 static int64_t common_state_now_us() {
     return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
@@ -3353,15 +4038,24 @@ static bool common_state_advise_huge(size_t size) {
         return false;
     }
     const size_t free_huge = common_state_free_huge_bytes();
-    return free_huge == SIZE_MAX || free_huge >= 2*size + (size_t(1) << 30);
+    if (free_huge == SIZE_MAX) {
+        // a container that hides /proc/buddyinfo: one 2 MiB fault can compact for seconds (13.9 s seen in a 73 MiB buffer), and
+        // stopping after the first slow one is too late then. That happens when the RAM is full of file cache, so ask for huge pages
+        // only while an eighth of it is free; without them a buffer costs about twice the time
+        const size_t mem_free  = common_state_meminfo("MemFree:");
+        const size_t mem_total = common_state_meminfo("MemTotal:");
+        return common_state_populate_threads() == 0 || (mem_free != SIZE_MAX && mem_total != SIZE_MAX && mem_free >= 2*size + mem_total/8);
+    }
+    return free_huge >= 2*size + (size_t(1) << 30);
 }
 
 // fault a MADV_HUGEPAGE buffer in now, one huge page at a time (each fault zeroes 2 MiB, well under a millisecond);
 // a slower fault means the kernel is reclaiming or compacting inline, so the rest of the buffer and the next fresh
-// buffers for 30 s keep 4 KiB pages: the stall is bounded by one fault
-static void common_state_fault_huge(void * ptr, size_t size) {
+// buffers for 30 s keep 4 KiB pages: the stall is one fault, which is short only where 2 MiB blocks are free (common_state_advise_huge)
+// n: how much of it now, the rest is only told about a slow fault. true: these pages are all there
+static bool common_state_fault_huge(void * ptr, size_t size, size_t n) {
     const size_t step = COMMON_STATE_HUGE_ALIGN;
-    for (size_t off = 0; off < size; off += step) {
+    for (size_t off = 0; off < n; off += step) {
         const int64_t t0 = common_state_now_us();
         static_cast<volatile char *>(ptr)[off] = 0;
         if (common_state_now_us() - t0 > 1000) {
@@ -3369,8 +4063,43 @@ static void common_state_fault_huge(void * ptr, size_t size) {
                 madvise(static_cast<char *>(ptr) + off + step, size - off - step, MADV_NOHUGEPAGE);
             }
             common_state_thp_backoff_until_us.store(common_state_now_us() + 30*1000*1000, std::memory_order_relaxed);
-            return;
+            return false;
         }
+    }
+    return true;
+}
+
+// make the pages that are still missing: 4 KiB faults during the copy cost several times the copy. The kernel makes them here in one call per
+// thread; where it does not know this call (before 5.14) or memory is short, the copy faults them in as before
+static void common_state_populate(void * ptr, size_t size) {
+#ifndef MADV_POPULATE_WRITE
+    constexpr int MADV_POPULATE_WRITE = 23;
+#endif
+    const int n_max = common_state_populate_threads();
+    if (n_max == 0) {
+        return;
+    }
+    const auto populate = [ptr, size](size_t beg, size_t end) {
+        return madvise(static_cast<char *>(ptr) + beg, std::min(end, size) - beg, MADV_POPULATE_WRITE) == 0;
+    };
+    // the first huge page's worth tells whether the call is known, before any thread is started
+    const size_t head = std::min(size, COMMON_STATE_HUGE_ALIGN);
+    if (!populate(0, head) || head == size) {
+        return;
+    }
+    const size_t n_thr = std::min<size_t>(n_max, std::max<size_t>(1, (size - head) >> 24)); // 16 MiB or more for each
+    const size_t part  = GGML_PAD((size - head) / n_thr + 1, COMMON_STATE_HUGE_ALIGN);
+    std::vector<std::thread> workers;
+    for (size_t beg = head + part; beg < size; beg += part) {
+        try {
+            workers.emplace_back(populate, beg, beg + part);
+        } catch (const std::exception &) {
+            break; // no thread to be had (std::system_error, std::bad_alloc): the copy makes these pages
+        }
+    }
+    populate(head, head + part);
+    for (auto & w : workers) {
+        w.join();
     }
 }
 
@@ -3382,34 +4111,105 @@ struct common_state_pool {
     std::vector<std::pair<void *, size_t>> free_list; // oldest first
     size_t free_bytes = 0;
     size_t limit;
+    bool   limit_env; // the user set it
+
+    // see common_state_set_extra
+    size_t used  = 0;
+    size_t more  = 0;
+    size_t bytes = 0; // all buffers, in use and kept
+    size_t peak  = 0; // most of them at once in common_state_set_extra, without `more`
+    bool   tight = false; // `more` was there once
+    std::unordered_set<const void *> no_keep; // see common_state_no_keep
+
+    size_t max_free() const {
+        return limit - std::min(limit, used);
+    }
+
+    // gives kept buffers back that are too much, the oldest first. n_new: bytes of a buffer that comes next
+    void shrink(size_t n_new, std::vector<void *> & release) {
+        // the rest of the process grows slowly. Without `more` the buffers reach their peak once, with it they come back to it later, next to more of
+        // that rest. So they stay a little below it from then on
+        const size_t n_max = tight ? peak - peak / 32 : SIZE_MAX;
+        while (!free_list.empty() && (free_bytes > max_free() || bytes + n_new > n_max)) {
+            const auto oldest = free_list.front();
+            free_bytes -= oldest.second;
+            bytes      -= oldest.second;
+            capacity.erase(oldest.first);
+            release.push_back(oldest.first);
+            free_list.erase(free_list.begin());
+        }
+    }
+
+    // the buffer that common_state_prepare is working on: the pages of the first part_done bytes exist
+    void * part_ptr  = nullptr;
+    size_t part_cap  = 0;
+    size_t part_done = 0;
+    bool   part_huge = false;
+
+    bool exact = false; // see common_state_set_limit
+
+    // a buffer serves a size that it holds and that is at least half of it
+    bool fits(size_t cap, size_t size) const {
+        return exact ? cap == GGML_PAD(size, COMMON_STATE_HUGE_ALIGN) : cap >= size && cap / 2 <= size;
+    }
+
+    bool fits_any(size_t cap, const std::vector<size_t> & sizes) const {
+        return std::any_of(sizes.begin(), sizes.end(), [this, cap](size_t size) { return fits(cap, size); });
+    }
+
+    // the new buffers that `sizes` take beside the pooled ones; used: the pooled ones that serve the others
+    std::vector<size_t> missing(const std::vector<size_t> & sizes, std::vector<bool> & used) const {
+        std::vector<size_t> res;
+        used.assign(free_list.size(), false);
+        for (const size_t size : sizes) {
+            if (!common_state_use_huge_pages(size)) {
+                continue;
+            }
+            size_t i = 0;
+            while (i < used.size() && (used[i] || !fits(free_list[i].second, size))) {
+                i++;
+            }
+            if (i < used.size()) {
+                used[i] = true;
+            } else {
+                res.push_back(GGML_PAD(size, COMMON_STATE_HUGE_ALIGN));
+            }
+        }
+        return res;
+    }
+
+    // takes pooled buffers that are not used out, oldest first, until at most n_max bytes are left
+    void drop(std::vector<bool> & used, size_t n_max, std::vector<std::pair<void *, size_t>> & release) {
+        for (size_t i = 0; i < free_list.size() && free_bytes > n_max; ) {
+            if (used[i]) {
+                i++;
+                continue;
+            }
+            release.push_back(free_list[i]);
+            free_bytes -= free_list[i].second;
+            bytes      -= free_list[i].second;
+            capacity.erase(free_list[i].first);
+            free_list.erase(free_list.begin() + i);
+            used.erase(used.begin() + i);
+        }
+    }
 
     // default: 1 GiB, at most 1/32 of physical memory (512 MiB on a 16 GiB machine); LLAMA_STATE_POOL_MIB overrides, 0 disables
     common_state_pool() {
         const char * env = getenv("LLAMA_STATE_POOL_MIB");
+        limit_env = env != nullptr;
         if (env) {
             limit = (size_t) std::max(0, atoi(env)) << 20;
-            return;
-        }
-        limit = size_t(1024) << 20;
-        const long pages     = sysconf(_SC_PHYS_PAGES);
-        const long page_size = sysconf(_SC_PAGESIZE);
-        if (pages > 0 && page_size > 0) {
-            limit = std::min(limit, (size_t) pages * (size_t) page_size / 32);
+        } else {
+            limit = size_t(1024) << 20;
+            const long pages     = sysconf(_SC_PHYS_PAGES);
+            const long page_size = sysconf(_SC_PAGESIZE);
+            if (pages > 0 && page_size > 0) {
+                limit = std::min(limit, (size_t) pages * (size_t) page_size / 32);
+            }
         }
     }
 };
-
-// MemAvailable from /proc/meminfo in bytes, SIZE_MAX if it cannot be read
-static size_t common_state_mem_available() {
-    std::ifstream f("/proc/meminfo");
-    std::string line;
-    while (f && std::getline(f, line)) {
-        if (line.rfind("MemAvailable:", 0) == 0) {
-            return (size_t) std::strtoull(line.c_str() + 13, nullptr, 10) << 10;
-        }
-    }
-    return SIZE_MAX;
-}
 
 static common_state_pool & common_state_get_pool() {
     // never destroyed: state buffers may be freed by other static destructors
@@ -3418,19 +4218,102 @@ static common_state_pool & common_state_get_pool() {
 }
 #endif
 
+// time this thread spent in getting state buffers, for common_state_trace
+static thread_local int64_t common_state_alloc_us = 0;
+
+static int64_t common_state_trace_min_ms() {
+    static const int64_t ms = [] {
+        const char * env = getenv("LLAMA_STATE_TRACE_MS");
+        return env ? (int64_t) atoll(env) : (int64_t) 500;
+    }();
+    return ms;
+}
+
+static void common_state_trace_counters(int64_t usage[6], int64_t vmstat[4]) {
+#if defined(__linux__)
+    struct rusage ru;
+    if (getrusage(RUSAGE_THREAD, &ru) == 0) {
+        usage[0] = ru.ru_utime.tv_sec*INT64_C(1000000) + ru.ru_utime.tv_usec;
+        usage[1] = ru.ru_stime.tv_sec*INT64_C(1000000) + ru.ru_stime.tv_usec;
+        usage[2] = ru.ru_minflt;
+        usage[3] = ru.ru_majflt;
+        usage[4] = ru.ru_nvcsw;
+        usage[5] = ru.ru_nivcsw;
+    }
+    std::ifstream f("/proc/vmstat");
+    std::string key;
+    int64_t value;
+    std::fill_n(vmstat, 4, 0);
+    while (f >> key >> value) {
+        if (key.rfind("allocstall", 0) == 0) {
+            vmstat[0] += value;
+        } else if (key == "pgscan_direct") {
+            vmstat[1] = value;
+        } else if (key == "pgsteal_direct") {
+            vmstat[2] = value;
+        } else if (key == "compact_stall") {
+            vmstat[3] = value;
+        }
+    }
+#else
+    GGML_UNUSED(usage);
+    GGML_UNUSED(vmstat);
+#endif
+}
+
+common_state_trace::common_state_trace() : t_start_us(ggml_time_us()), alloc_us(common_state_alloc_us) {
+    if (common_state_trace_min_ms() >= 0) {
+        common_state_trace_counters(usage, vmstat);
+    }
+}
+
+void common_state_trace::device_ready() {
+    t_device_us = ggml_time_us() - t_start_us - (common_state_alloc_us - alloc_us);
+}
+
+void common_state_trace::report(const char * what, size_t size) const {
+    const int64_t t_us   = ggml_time_us() - t_start_us;
+    const int64_t min_ms = common_state_trace_min_ms();
+    if (min_ms < 0 || t_us < min_ms*1000) {
+        return;
+    }
+    int64_t u[6] = {};
+    int64_t v[4] = {};
+    common_state_trace_counters(u, v);
+    for (int i = 0; i < 6; i++) {
+        u[i] -= usage[i];
+    }
+    for (int i = 0; i < 4; i++) {
+        v[i] -= vmstat[i];
+    }
+    LOG_WRN("%s: slow state copy (%s, %.1f MiB): %.0f ms, of it new memory %.0f, waiting for the device %.0f | thread: user %.0f ms, kernel %.0f ms, "
+            "page faults %" PRId64 " + %" PRId64 " from disk, switches %" PRId64 " + %" PRId64 " | system: direct reclaims %" PRId64 " (scanned %" PRId64 ", freed %" PRId64
+            " pages), compaction stalls %" PRId64 "\n", __func__, what, size/1024.0/1024.0, t_us/1000.0, (common_state_alloc_us - alloc_us)/1000.0, t_device_us/1000.0,
+            u[0]/1000.0, u[1]/1000.0, u[2], u[3], u[4], u[5], v[0], v[1], v[2], v[3]);
+}
+
+static void * common_state_alloc_impl(size_t size);
+
 void * common_state_alloc(size_t size) {
+    const int64_t t0 = ggml_time_us();
+    void * ptr = common_state_alloc_impl(size);
+    common_state_alloc_us += ggml_time_us() - t0;
+    return ptr;
+}
+
+static void * common_state_alloc_impl(size_t size) {
     if (!common_state_use_huge_pages(size)) {
         return ::operator new(size);
     }
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
     auto & pool = common_state_get_pool();
     {
-        std::lock_guard<std::mutex> lock(pool.mutex);
+        std::unique_lock<std::mutex> lock(pool.mutex);
         // smallest pooled buffer that fits and wastes at most half of itself
         size_t best = pool.free_list.size();
         for (size_t i = 0; i < pool.free_list.size(); ++i) {
             const size_t cap = pool.free_list[i].second;
-            if (cap >= size && cap / 2 <= size && (best == pool.free_list.size() || cap < pool.free_list[best].second)) {
+            if (pool.fits(cap, size) && (best == pool.free_list.size() || cap < pool.free_list[best].second)) {
                 best = i;
             }
         }
@@ -3440,18 +4323,49 @@ void * common_state_alloc(size_t size) {
             pool.free_list.erase(pool.free_list.begin() + best);
             return ptr;
         }
+        if (pool.part_ptr != nullptr && pool.fits(pool.part_cap, size)) {
+            // a request came before this one was ready: only the rest of its pages is missing
+            char * ptr = static_cast<char *>(std::exchange(pool.part_ptr, nullptr));
+            const size_t done = pool.part_done;
+            const size_t cap  = pool.part_cap;
+            pool.capacity[ptr] = cap;
+            pool.bytes += cap;
+            lock.unlock();
+            common_state_populate(ptr + done, cap - done);
+            return ptr;
+        }
     }
 
     const size_t cap = GGML_PAD(size, COMMON_STATE_HUGE_ALIGN);
+    std::vector<void *> release;
+    {
+        std::lock_guard<std::mutex> lock(pool.mutex);
+        pool.shrink(cap, release);
+    }
+    for (void * p : release) {
+        free(p);
+    }
     void * ptr = nullptr;
     if (posix_memalign(&ptr, COMMON_STATE_HUGE_ALIGN, cap) != 0) {
         throw std::bad_alloc();
     }
-    if (common_state_advise_huge(cap) && madvise(ptr, cap, MADV_HUGEPAGE) == 0 && common_state_thp_defrag_inline()) {
-        common_state_fault_huge(ptr, cap);
+    bool is_ready = false;
+    if (common_state_advise_huge(cap) && madvise(ptr, cap, MADV_HUGEPAGE) == 0) {
+        is_ready = common_state_thp_defrag_inline() && common_state_fault_huge(ptr, cap, cap);
+    } else if (common_state_thp_defrag_always() && common_state_populate_threads() > 0) {
+        madvise(ptr, cap, MADV_NOHUGEPAGE);
+    }
+    if (!is_ready) {
+        common_state_populate(ptr, cap);
     }
     std::lock_guard<std::mutex> lock(pool.mutex);
-    pool.capacity[ptr] = cap;
+    try {
+        pool.capacity[ptr] = cap;
+        pool.bytes += cap;
+    } catch (...) {
+        free(ptr);
+        throw;
+    }
     return ptr;
 #else
     return nullptr;
@@ -3466,32 +4380,184 @@ void common_state_free(void * ptr, size_t size) {
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
     auto & pool = common_state_get_pool();
     // keep nothing back when the system is short of memory
-    const bool keep = pool.limit > 0 && common_state_mem_available() >= (size_t(2) << 30);
+    const bool keep = pool.limit > 0 && common_state_meminfo("MemAvailable:") >= (size_t(2) << 30);
     std::vector<void *> release;
     {
         std::lock_guard<std::mutex> lock(pool.mutex);
         auto it = pool.capacity.find(ptr);
         GGML_ASSERT(it != pool.capacity.end());
-        if (!keep) {
+        if (pool.no_keep.erase(ptr) > 0 || !keep) {
+            pool.bytes -= it->second;
             pool.capacity.erase(it);
             release.push_back(ptr);
         } else {
             pool.free_list.emplace_back(ptr, it->second);
             pool.free_bytes += it->second;
         }
-        while (pool.free_bytes > pool.limit) {
-            auto & oldest = pool.free_list.front();
-            pool.free_bytes -= oldest.second;
-            pool.capacity.erase(oldest.first);
-            release.push_back(oldest.first);
-            pool.free_list.erase(pool.free_list.begin());
-        }
+        pool.shrink(0, release);
     }
     for (void * p : release) {
         free(p);
     }
 #else
     free(ptr);
+#endif
+}
+
+void common_state_set_limit(size_t limit, bool exact) {
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    auto & pool = common_state_get_pool();
+    std::lock_guard<std::mutex> lock(pool.mutex);
+    pool.exact = exact;
+    if (!pool.limit_env) {
+        pool.limit = limit;
+    }
+#else
+    GGML_UNUSED(limit);
+    GGML_UNUSED(exact);
+#endif
+}
+
+size_t common_state_set_extra(size_t used, size_t more) {
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    auto & pool = common_state_get_pool();
+    std::vector<void *> release;
+    size_t res;
+    {
+        std::lock_guard<std::mutex> lock(pool.mutex);
+        pool.used = used;
+        pool.more = more;
+        pool.tight |= more > 0;
+        pool.peak = std::max(pool.peak, pool.bytes - std::min(pool.bytes, more));
+        pool.shrink(0, release);
+        res = pool.free_bytes;
+    }
+    for (void * p : release) {
+        free(p);
+    }
+    return res;
+#else
+    GGML_UNUSED(used);
+    GGML_UNUSED(more);
+    return 0;
+#endif
+}
+
+void common_state_no_keep(const void * ptr) {
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    auto & pool = common_state_get_pool();
+    std::lock_guard<std::mutex> lock(pool.mutex);
+    if (pool.capacity.count(const_cast<void *>(ptr)) > 0) {
+        pool.no_keep.insert(ptr);
+    }
+#else
+    GGML_UNUSED(ptr);
+#endif
+}
+
+size_t common_state_buffer_size(size_t size) {
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    return common_state_use_huge_pages(size) ? GGML_PAD(size, COMMON_STATE_HUGE_ALIGN) : size;
+#else
+    return size;
+#endif
+}
+
+bool common_state_prepare(const std::vector<size_t> & sizes, size_t limit) {
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    auto & pool = common_state_get_pool();
+    std::unique_lock<std::mutex> lock(pool.mutex);
+    if (pool.limit == 0) {
+        return false; // nothing is kept
+    }
+    if (pool.part_ptr != nullptr && !pool.fits_any(pool.part_cap, sizes)) {
+        free(std::exchange(pool.part_ptr, nullptr)); // for sizes of an earlier call
+    }
+    if (pool.part_ptr == nullptr) {
+        std::vector<bool> used;
+        const auto sizes_new = pool.missing(sizes, used);
+        size_t n_used = 0;
+        for (size_t i = 0; i < used.size(); i++) {
+            n_used += used[i] ? pool.free_list[i].second : 0;
+        }
+        const auto it = std::find_if(sizes_new.begin(), sizes_new.end(), [&](size_t cap) { return n_used <= limit && cap <= limit - n_used; });
+        if (it == sizes_new.end()) {
+            return false;
+        }
+        const size_t cap = *it;
+        std::vector<std::pair<void *, size_t>> release;
+        pool.drop(used, limit - cap, release);
+        for (const auto & buf : release) {
+            free(buf.first);
+        }
+        void * ptr = nullptr;
+        if (posix_memalign(&ptr, COMMON_STATE_HUGE_ALIGN, cap) != 0) {
+            return false;
+        }
+        pool.part_huge = common_state_advise_huge(cap) && madvise(ptr, cap, MADV_HUGEPAGE) == 0;
+        if (!pool.part_huge && common_state_thp_defrag_always()) {
+            madvise(ptr, cap, MADV_NOHUGEPAGE);
+        }
+        pool.part_ptr  = ptr;
+        pool.part_cap  = cap;
+        pool.part_done = 0;
+    }
+
+    char * beg = static_cast<char *>(pool.part_ptr) + pool.part_done;
+    const size_t left = pool.part_cap - pool.part_done;
+    const size_t n    = std::min(left, size_t(8) << 20);
+    if (pool.part_huge && common_state_thp_defrag_inline()) {
+        common_state_fault_huge(beg, left, n);
+    }
+    common_state_populate(beg, n);
+    for (size_t off = 0; off < n; off += 4096) {
+        static_cast<volatile char *>(beg)[off] = 0; // where the kernel does not know the call above
+    }
+    pool.part_done += n;
+    if (pool.part_done == pool.part_cap) {
+        void * ptr = std::exchange(pool.part_ptr, nullptr);
+        pool.capacity[ptr] = pool.part_cap;
+        pool.bytes += pool.part_cap;
+        pool.free_list.emplace_back(ptr, pool.part_cap);
+        pool.free_bytes += pool.part_cap;
+    }
+    return true;
+#else
+    GGML_UNUSED(sizes);
+    GGML_UNUSED(limit);
+    return false;
+#endif
+}
+
+size_t common_state_trim(size_t keep, const std::vector<size_t> & sizes) {
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    auto & pool = common_state_get_pool();
+    std::vector<std::pair<void *, size_t>> release;
+    size_t res = 0;
+    {
+        std::lock_guard<std::mutex> lock(pool.mutex);
+        std::vector<bool> used;
+        size_t need = 0;
+        for (const size_t cap : pool.missing(sizes, used)) {
+            need += cap;
+        }
+        pool.drop(used, keep - std::min(keep, need), release);
+        for (const auto & buf : release) {
+            res += buf.second;
+        }
+        if (pool.part_ptr != nullptr && pool.free_bytes + pool.part_cap > keep && !pool.fits_any(pool.part_cap, sizes)) {
+            res += pool.part_done;
+            release.emplace_back(std::exchange(pool.part_ptr, nullptr), pool.part_cap);
+        }
+    }
+    for (const auto & buf : release) {
+        free(buf.first);
+    }
+    return res;
+#else
+    GGML_UNUSED(keep);
+    GGML_UNUSED(sizes);
+    return 0;
 #endif
 }
 

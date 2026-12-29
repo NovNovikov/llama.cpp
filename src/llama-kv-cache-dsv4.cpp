@@ -95,7 +95,7 @@ static llama_ubatch dsv4_build_raw_write_ubatch(const llama_ubatch & ubatch) {
         return ubatch;
     }
     ASSERT_EMBD_OR_TOKEN(ubatch);
-    if (ubatch.embd) {
+    if (ubatch.has_embd()) {
         throw std::runtime_error("DSV4 coupled embedding ubatches are not supported");
     }
 
@@ -182,6 +182,7 @@ static llama_ubatch dsv4_build_raw_write_ubatch(const llama_ubatch & ubatch) {
         /*.span         =*/ nullptr,
         /*.span_type    =*/ nullptr,
         /*.attn_scope   =*/ nullptr,
+        /*.tree_parent  =*/ nullptr,
         /*.data         =*/ data,
     };
 
@@ -1853,6 +1854,18 @@ llama_memory_context_ptr llama_kv_cache_dsv4::init_batch(
     const bool comp_per_seq = csa_state->get_n_stream() > 1 && !csa_pool;
     const bool has_coupled = dsv4_batch_has_coupled(balloc.get_batch());
 
+    // the positions at which a sequence's state is read inside this batch (in-call checkpoints), for the deepseek41 prompt prune
+    state_reads.assign(n_seq_max, {});
+    for (const int32_t i : balloc.state_reads) {
+        const llama_batch & b = balloc.get_batch();
+        if (i > 0 && i < b.n_tokens && b.n_seq_id[i] >= 1 && (uint32_t) b.seq_id[i][0] < n_seq_max) {
+            state_reads[b.seq_id[i][0]].push_back(b.pos[i]);
+        }
+    }
+
+    // [TAG_SWA_KEEP_DRAFT] set for the split with the drafts last, only for a batch that would lose window cells
+    uint32_t n_rows_last = 0;
+
     const auto make_context = [&](std::vector<llama_ubatch> ubatches) -> llama_memory_context_ptr {
         // a unified raw cache tags a coupled token with all its sequences, no per-sequence copies
         auto ubatches_raw = raw_per_seq ? dsv4_build_raw_write_ubatches(ubatches) : ubatches;
@@ -1865,6 +1878,13 @@ llama_memory_context_ptr llama_kv_cache_dsv4::init_batch(
         auto sinfos_raw_swa_write = kv_raw->get_swa()->prepare(ubatches_raw);
         if (sinfos_raw_swa_write.empty()) {
             return nullptr;
+        }
+
+        if (!has_coupled && n_rows_last == 0) {
+            n_rows_last = kv_raw->get_swa()->split_again();
+            if (n_rows_last > 0) {
+                return nullptr;
+            }
         }
 
         auto sinfos_raw_swa_read = dsv4_build_raw_read_sinfos(sinfos_raw_swa_write, ubatches);
@@ -1886,8 +1906,10 @@ llama_memory_context_ptr llama_kv_cache_dsv4::init_batch(
     // Independent sequences can share an equal-length ubatch.
     // Coupled sequence sets still serialize until
     // DSV4 has explicit shared-state handling for compressed streams.
-    do {
-        balloc.split_reset();
+    while (true) {
+        const uint32_t n_rows_last_cur = n_rows_last;
+
+        balloc.split_reset(0, n_rows_last_cur);
 
         std::vector<llama_ubatch> ubatches;
         while (true) {
@@ -1913,7 +1935,11 @@ llama_memory_context_ptr llama_kv_cache_dsv4::init_batch(
         if (auto ctx = make_context(std::move(ubatches))) {
             return ctx;
         }
-    } while (false);
+
+        if (n_rows_last == n_rows_last_cur) {
+            break;
+        }
+    }
 
     return std::make_unique<llama_kv_cache_dsv4_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
 }
@@ -2053,6 +2079,36 @@ void llama_kv_cache_dsv4::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_ds
         rs_idx[seq_id_dst] = 0;
         rs_max[seq_id_dst] = 0;
     }
+}
+
+void llama_kv_cache_dsv4::seq_wipe(llama_seq_id seq_id) {
+    kv_raw->seq_wipe(seq_id);
+
+    if (csa_pool) {
+        // clear_compressed() only unmaps the pages of a shared stream, here their rows may not be finite
+        const auto wipe_pages = [seq_id](const llama_kv_cache & kv, const llama_dsv4_row_pool & pool) {
+            for (int32_t page : pool.get_table(seq_id)) {
+                if (page < 0 || !pool.is_exclusive(page)) {
+                    continue;
+                }
+                for (uint32_t il : kv.get_layer_ids()) {
+                    ggml_tensor * k = kv.get_k_storage(il);
+                    const size_t page_bytes = pool.get_page_size()*k->nb[1];
+                    ggml_backend_tensor_memset(k, 0, page*page_bytes, page_bytes);
+                }
+            }
+            // an ubatch that completes no block writes to the last row, which no page maps but the attention math reads
+            for (uint32_t il : kv.get_layer_ids()) {
+                ggml_tensor * k = kv.get_k_storage(il);
+                ggml_backend_tensor_memset(k, 0, (kv.get_size() - 1)*k->nb[1], k->nb[1]);
+            }
+        };
+        wipe_pages(*kv_csa, *csa_pool);
+        wipe_pages(*kv_hca, *hca_pool);
+        wipe_pages(*kv_lid, *lid_pool);
+    }
+
+    clear_compressed(seq_id, true);
 }
 
 void llama_kv_cache_dsv4::seq_keep(llama_seq_id seq_id) {
@@ -2815,6 +2871,7 @@ llama_kv_cache_dsv4_context::llama_kv_cache_dsv4_context(
     }
     this->output_pos = std::move(output_pos);
     this->p_min      = std::move(p_min);
+    this->state_reads = kv->state_reads;
 }
 
 llama_kv_cache_dsv4_context::~llama_kv_cache_dsv4_context() = default;

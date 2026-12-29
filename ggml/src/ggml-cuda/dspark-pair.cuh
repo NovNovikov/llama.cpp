@@ -1,5 +1,8 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 #pragma once
 
+#include "common-reduce.cuh"
+#include "quantize.cuh"
 #include "vecdotq.cuh"
 
 // One block per vocabulary row, as in both original four-warp Q8_0 MMVQs.

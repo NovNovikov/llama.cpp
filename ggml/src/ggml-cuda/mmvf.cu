@@ -1,9 +1,16 @@
 #include "ggml.h"
-#include "common.cuh"
+#include "common-arch.cuh"
+#include "common-context.cuh"
+#include "common-launch.cuh"
+#include "common-reduce.cuh"
+#include "common-fastdiv.cuh"
+#include "common-math.cuh"
 #include "unary.cuh"
 #include "mmvf.cuh"
-#include "mmf.cuh"
 #include "convert.cuh"
+#include "hip-step.h"
+
+#include <atomic>
 
 #if defined(GGML_USE_HIP)
 // Flash-Next BF16 HC up, K=320. Each wave replays five 32-lane reductions
@@ -42,6 +49,91 @@ static __global__ void mmvf_hc_up_gfx1201(const nv_bfloat16 * x, const float * y
         }
     }
 }
+
+// One step of a reduce-scatter over the lanes of a wave: 2*n values per lane become n, the other half goes to lane ^ off.
+template <int off, int n>
+static __device__ __forceinline__ void mmvf_scatter_step(float (&v)[32], const int lane) {
+    const bool upper = lane & off;
+#pragma unroll
+    for (int i = 0; i < n; ++i) {
+        const float send = upper ? v[i] : v[i + n];
+        const float keep = upper ? v[i + n] : v[i];
+        v[i] = keep + __shfl_xor(send, off, 32);
+    }
+}
+
+// mul_mat_vec_f<float, float, ncols_dst, 256> with R rows per block: the lanes and waves take the same columns and all sums run in the same order, so
+// the same bits. The rows of a block share the loads of y, the loads of 4 K steps are in flight together and all rows are reduced at once.
+template <int ncols_dst, int R>
+static __global__ void __launch_bounds__(256, 1) mul_mat_vec_f32_rows_hip(const float * x, const float * y, float * dst, const int ncols2,
+        const int nrows, const int64_t stride_row, const int64_t stride_col_y, const int64_t stride_col_dst) {
+#if defined(RDNA3) || defined(RDNA4)
+    static_assert(R*ncols_dst <= 32, "one value per lane after the reduction");
+    constexpr int nk = 4;
+
+    __shared__ float red[8][32];
+
+    const int tid  = threadIdx.x;
+    const int lane = tid % 32;
+    const int row0 = blockIdx.x*R;
+
+    float v[32];
+#pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        v[i] = 0.0f;
+    }
+    for (int base = 0; base < ncols2; base += nk*256) {
+        float2 xv[nk][R];
+        float2 yv[nk][ncols_dst];
+#pragma unroll
+        for (int k = 0; k < nk; ++k) {
+            const int col2 = base + k*256 + tid;
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                xv[k][r] = ((const float2 *) (x + min(row0 + r, nrows - 1)*stride_row))[col2];
+            }
+#pragma unroll
+            for (int j = 0; j < ncols_dst; ++j) {
+                yv[k][j] = ((const float2 *) (y + j*stride_col_y))[col2];
+            }
+        }
+#pragma unroll
+        for (int k = 0; k < nk; ++k) {
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+#pragma unroll
+                for (int j = 0; j < ncols_dst; ++j) {
+                    ggml_cuda_mad(v[r*ncols_dst + j], xv[k][r].x, yv[k][j].x);
+                    ggml_cuda_mad(v[r*ncols_dst + j], xv[k][r].y, yv[k][j].y);
+                }
+            }
+        }
+    }
+
+    // lanes 1, 2, 4, 8 and 16 apart, the order of warp_reduce_sum; lane l keeps value bit_reverse(l)
+    mmvf_scatter_step< 1, 16>(v, lane);
+    mmvf_scatter_step< 2,  8>(v, lane);
+    mmvf_scatter_step< 4,  4>(v, lane);
+    mmvf_scatter_step< 8,  2>(v, lane);
+    mmvf_scatter_step<16,  1>(v, lane);
+    const int j = ((lane & 1) << 4) | ((lane & 2) << 2) | (lane & 4) | ((lane & 8) >> 2) | ((lane & 16) >> 4);
+    red[tid / 32][j] = v[0];
+    __syncthreads();
+
+    if (tid < R*ncols_dst) {
+        const int r = tid / ncols_dst;
+        const int c = tid % ncols_dst;
+        if (row0 + r < nrows) {
+            const float s03 = (red[0][tid] + red[1][tid]) + (red[2][tid] + red[3][tid]);
+            const float s47 = (red[4][tid] + red[5][tid]) + (red[6][tid] + red[7][tid]);
+            dst[c*stride_col_dst + row0 + r] = (s03 + s47) + 0.0f;
+        }
+    }
+#else
+    GGML_UNUSED_VARS(x, y, dst, ncols2, nrows, stride_row, stride_col_y, stride_col_dst);
+    NO_DEVICE_CODE;
+#endif // defined(RDNA3) || defined(RDNA4)
+}
 #endif // defined(GGML_USE_HIP)
 
 static __device__ __forceinline__ float2 mmvf_load_fp8x2(const ggml_fp8_e4m3_t * x, const int col2) {
@@ -53,21 +145,23 @@ static __device__ __forceinline__ float2 mmvf_load_fp8x2(const ggml_fp8_e4m3_t *
 }
 
 template <typename T, typename type_acc, int ncols_dst, int block_size, bool has_fusion = false, bool is_multi_token_id = false,
-    typename T_y = float>
+    typename T_y = float, typename T_dst = float>
 static __global__ void mul_mat_vec_f(
-        const T * x_ptr, const T_y * y_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion, float * dst_ptr,
+        const T * x_ptr, const T_y * y_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion, T_dst * dst_ptr,
         const int ncols2, const uint3 nchannels_y, const int stride_row, const int stride_col_y2, const int stride_col_dst,
         const uint3 channel_ratio, const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
         const uint3 sample_ratio, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst,
         const int ids_stride) {
     static_assert(std::is_same_v<T_y, float> || (std::is_same_v<T_y, nv_bfloat16> &&
         (std::is_same_v<T, nv_bfloat16> || std::is_same_v<T, ggml_fp8_e4m3_t>)), "a BF16 src1 needs BF16 or FP8 weights");
+    static_assert(std::is_same_v<T_dst, float> || (std::is_same_v<T_dst, nv_bfloat16> &&
+        (std::is_same_v<T, nv_bfloat16> || std::is_same_v<T, ggml_fp8_e4m3_t>)), "a BF16 dst needs BF16 or FP8 weights");
     using T_y2 = std::conditional_t<std::is_same_v<T_y, nv_bfloat16>, nv_bfloat162, float2>; // a pair of src1 values
 
     const T       * GGML_CUDA_RESTRICT x   = x_ptr;
     const T_y     * GGML_CUDA_RESTRICT y   = y_ptr;
     const int32_t * GGML_CUDA_RESTRICT ids = ids_ptr;
-    float         * GGML_CUDA_RESTRICT dst = dst_ptr;
+    T_dst         * GGML_CUDA_RESTRICT dst = dst_ptr;
     const int row         = blockIdx.x*blockDim.y + threadIdx.y;
     // for MUL_MAT_ID - blockIdx.y = n_expert_used, blockIdx.z = ncols_dst (tokens)
     const int channel_dst = blockIdx.y;
@@ -107,6 +201,7 @@ static __global__ void mul_mat_vec_f(
 
     bool use_gate = false;
     bool use_bias = false;
+    bool use_bias_bf16 = false;
     bool use_gate_bias = false;
     bool use_scale = false;
     bool use_gate_scale = false;
@@ -121,6 +216,11 @@ static __global__ void mul_mat_vec_f(
     if constexpr (has_fusion) {
         use_gate = fusion.gate != nullptr;
         use_bias = fusion.x_bias != nullptr;
+        if constexpr (!std::is_same_v<T_dst, float> && !is_multi_token_id) {
+            // a BF16 result can have a BF16 bias (e.g. the residual), MUL_MAT_ID gets an F32 one
+            use_bias_bf16 = use_bias && fusion.x_bias_type == GGML_TYPE_BF16;
+            use_bias      = use_bias && !use_bias_bf16;
+        }
         use_gate_bias = fusion.gate_bias != nullptr;
         if constexpr (std::is_same_v<T, ggml_fp8_e4m3_t>) {
             use_scale = fusion.x_scale != nullptr;
@@ -418,7 +518,7 @@ static __global__ void mul_mat_vec_f(
             const T_y2 * y2 = (const T_y2 *) y;
             for (int col2 = tid; col2 < ncols2; col2 += block_size) {
                 const float2 tmpx = mmvf_load_fp8x2(x, col2);
-                float2 tmpx_gate = {};
+                [[maybe_unused]] float2 tmpx_gate = {};
                 if constexpr (has_fusion) {
                     if (use_gate) {
                         tmpx_gate = mmvf_load_fp8x2(gate_x, col2);
@@ -497,6 +597,11 @@ static __global__ void mul_mat_vec_f(
         if (use_bias) {
             value += x_bias[tid*stride_col_dst + row];
         }
+        if (use_bias_bf16) {
+            // a BF16 bias has the layout of dst
+            const int64_t i_bias = int64_t(sample_dst)*stride_sample_dst + int64_t(channel_dst)*stride_channel_dst + tid*stride_col_dst + row;
+            value += ggml_cuda_cast<float>(static_cast<const nv_bfloat16 *>(fusion.x_bias)[i_bias]);
+        }
 
         if (use_gate) {
             float gate_value = sumf_gate[tid];
@@ -526,10 +631,10 @@ static __global__ void mul_mat_vec_f(
         }
     }
 
-    dst[tid*stride_col_dst + row] = value;
+    dst[tid*stride_col_dst + row] = ggml_cuda_cast<T_dst>(value);
 
     if constexpr (!has_fusion) {
-        GGML_UNUSED_VARS(use_gate, use_bias, use_gate_bias, use_scale, use_gate_scale, glu_op, glu_limit, gate_x, x_bias, gate_bias,
+        GGML_UNUSED_VARS(use_gate, use_bias, use_bias_bf16, use_gate_bias, use_scale, use_gate_scale, glu_op, glu_limit, gate_x, x_bias, gate_bias,
             x_scale, gate_scale, sumf_gate);
     }
     if constexpr (!std::is_same_v<T, ggml_fp8_e4m3_t>) {
@@ -538,15 +643,6 @@ static __global__ void mul_mat_vec_f(
 }
 
 #if !defined(GGML_USE_HIP)
-// GGML_CUDA_MMVF_BF16_WARP_ROWS=0 keeps the block-per-row kernel
-static bool ggml_cuda_mmvf_bf16_warp_rows_enabled() {
-    static const bool enabled = [] {
-        const char * env = getenv("GGML_CUDA_MMVF_BF16_WARP_ROWS");
-        return env == nullptr || atoi(env) != 0;
-    }();
-    return enabled;
-}
-
 // one warp per row at niter == 1; lane 0 replays mul_mat_vec_f's cross-warp reduction, so results are bitwise equal
 template <int nw>
 static __global__ void mul_mat_vec_f_bf16_warp_rows(
@@ -622,9 +718,10 @@ static __global__ void mul_mat_vec_f_bf16_warp_rows(
 }
 #endif // !defined(GGML_USE_HIP)
 
-template<typename T, typename type_acc, int ncols_dst, int block_size, bool is_multi_token_id = false, typename T_y = float>
+template<typename T, typename type_acc, int ncols_dst, int block_size, bool is_multi_token_id = false, typename T_y = float,
+    typename T_dst = float>
 static void mul_mat_vec_f_switch_fusion(
-        const T * x, const T_y * y, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
+        const T * x, const T_y * y, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, T_dst * dst,
         const int64_t ncols, const uint3 nchannels_y,
         const int64_t stride_row, const int64_t stride_col_y, const int64_t stride_col_dst,
         const uint3 channel_ratio, const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
@@ -637,7 +734,7 @@ static void mul_mat_vec_f_switch_fusion(
         fusion.x_scale != nullptr || fusion.gate_scale != nullptr;
     if constexpr (ncols_dst == 1) {
         if (has_fusion) {
-            ggml_cuda_kernel_launch(mul_mat_vec_f<T, type_acc, ncols_dst, block_size, true, is_multi_token_id, T_y>, launch_params,
+            ggml_cuda_kernel_launch(mul_mat_vec_f<T, type_acc, ncols_dst, block_size, true, is_multi_token_id, T_y, T_dst>, launch_params,
                 x, y, ids, fusion, dst, ncols, nchannels_y, stride_row, stride_col_y, stride_col_dst,
                 channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
                 sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride);
@@ -647,16 +744,16 @@ static void mul_mat_vec_f_switch_fusion(
 
     GGML_ASSERT(!has_fusion && "fusion only supported for ncols_dst=1");
 
-    ggml_cuda_kernel_launch(mul_mat_vec_f<T, type_acc, ncols_dst, block_size, false, is_multi_token_id, T_y>, launch_params,
+    ggml_cuda_kernel_launch(mul_mat_vec_f<T, type_acc, ncols_dst, block_size, false, is_multi_token_id, T_y, T_dst>, launch_params,
         x, y, ids, fusion, dst, ncols, nchannels_y, stride_row, stride_col_y, stride_col_dst,
         channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
         sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride);
 
 }
 
-template <typename T, typename type_acc, int ncols_dst, bool is_multi_token_id = false, typename T_y = float>
+template <typename T, typename type_acc, int ncols_dst, bool is_multi_token_id = false, typename T_y = float, typename T_dst = float>
 void launch_mul_mat_vec_f_cuda(
-        const T * x, const T_y * y, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
+        const T * x, const T_y * y, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, T_dst * dst,
         const int64_t ncols, const int64_t nrows,
         const int64_t stride_row, const int64_t stride_col_y, const int64_t stride_col_dst,
         const int64_t nchannels_x, const int64_t nchannels_y, const int64_t nchannels_dst,
@@ -677,7 +774,8 @@ void launch_mul_mat_vec_f_cuda(
 
 #if defined(GGML_USE_HIP)
     if constexpr (ncols_dst == 1 && !is_multi_token_id && std::is_same_v<T, nv_bfloat16> &&
-                  std::is_same_v<decltype(y), const float *> && std::is_same_v<type_acc, float>) {
+                  std::is_same_v<decltype(y), const float *> && std::is_same_v<type_acc, float> &&
+                  std::is_same_v<T_dst, float>) {
         if (ggml_cuda_info().devices[device].cc == GGML_CUDA_CC_RDNA4 + 1 && warp_size == 32 &&
                 ncols == 320 && nrows == 10240 && stride_row == 320 && !ids &&
                 nchannels_dst == 1 && nsamples_or_ntokens == 1 && !fusion.gate && !fusion.x_bias &&
@@ -697,6 +795,23 @@ void launch_mul_mat_vec_f_cuda(
     }
 #endif // defined(GGML_USE_HIP)
 
+#if defined(GGML_USE_HIP)
+    if constexpr (ncols_dst >= 2 && !is_multi_token_id && std::is_same_v<T, float> && std::is_same_v<T_y, float> && std::is_same_v<T_dst, float>) {
+        const int cc = ggml_cuda_info().devices[device].cc;
+        if (ggml_hip_step_part(GGML_HIP_STEP_ROUTER) && (GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) && warp_size == 32 && !ids &&
+                nchannels_dst == 1 && nsamples_or_ntokens == 1 && ncols % 2048 == 0 && ncols <= 8192 && nrows <= 1024) {
+            constexpr int R = 4;
+            const ggml_cuda_kernel_launch_params p = {dim3((nrows + R - 1) / R), dim3(256), 0, stream};
+            ggml_cuda_kernel_launch(mul_mat_vec_f32_rows_hip<ncols_dst, R>, p, x, y, dst, ncols/2, nrows, stride_row, stride_col_y, stride_col_dst);
+            static std::atomic<bool> logged{false};
+            if (!logged.exchange(true)) {
+                GGML_LOG_INFO("%s: F32 mat-vecs with %d rows per block (GGML_HIP_STEP_FUSE=1)\n", __func__, R);
+            }
+            return;
+        }
+    }
+#endif // defined(GGML_USE_HIP)
+
     int64_t block_size_best = warp_size;
     int64_t niter_best      = (ncols + 2*warp_size - 1) / (2*warp_size);
     int64_t max_block_size  = 256;
@@ -712,9 +827,10 @@ void launch_mul_mat_vec_f_cuda(
     }
 
 #if !defined(GGML_USE_HIP)
-    if constexpr (ncols_dst == 1 && !is_multi_token_id && std::is_same_v<T, nv_bfloat16> && std::is_same_v<T_y, float>) {
+    if constexpr (ncols_dst == 1 && !is_multi_token_id && std::is_same_v<T, nv_bfloat16> && std::is_same_v<T_y, float> &&
+                  std::is_same_v<T_dst, float>) {
         // short BF16 rows (e.g. a vocab-wide projection of a small rank): one warp per row instead of a block-wide reduction through shared memory
-        if (warp_size == 32 && !ids && niter_best == 1 && ggml_cuda_mmvf_bf16_warp_rows_enabled() && block_size_best > warp_size && nchannels_dst == 1 && nsamples_or_ntokens == 1 &&
+        if (warp_size == 32 && !ids && niter_best == 1 && block_size_best > warp_size && nchannels_dst == 1 && nsamples_or_ntokens == 1 &&
                 !fusion.gate && !fusion.gate_bias && !fusion.x_scale && !fusion.gate_scale) {
             constexpr int rows_per_block = 8;
             const ggml_cuda_kernel_launch_params launch_params = {
@@ -804,9 +920,9 @@ void launch_mul_mat_vec_f_cuda(
     }
 }
 
-template <typename T, typename type_acc, typename T_y>
+template <typename T, typename type_acc, typename T_y, typename T_dst>
 static void mul_mat_vec_f_cuda_switch_ncols_dst(
-        const T * x, const T_y * y, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
+        const T * x, const T_y * y, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, T_dst * dst,
         const int64_t ncols, const int64_t nrows, const int64_t ncols_dst,
         const int64_t stride_row, const int64_t stride_col_y, const int64_t stride_col_dst,
         const int64_t nchannels_x, const int64_t nchannels_y, const int64_t nchannels_dst,
@@ -900,9 +1016,9 @@ static void mul_mat_vec_f_cuda_switch_ncols_dst(
     }
 }
 
-template<typename T, typename T_y>
+template<typename T, typename T_y, typename T_dst>
 static void mul_mat_vec_f_cuda(
-        const T * x, const T_y * y, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
+        const T * x, const T_y * y, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, T_dst * dst,
         const int64_t ncols, const int64_t nrows, const int64_t ncols_dst,
         const int64_t stride_row, const int64_t stride_col_y, const int stride_col_dst,
         const int64_t nchannels_x, const int64_t nchannels_y, const int64_t nchannels_dst,
@@ -927,11 +1043,12 @@ static void mul_mat_vec_f_cuda(
 
 void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
     const ggml_cuda_mm_fusion_args_host * fusion) {
-    // a BF16 src1 only for BF16 and FP8 weights
+    // a BF16 src1 and a BF16 dst only for BF16 and FP8 weights
     GGML_ASSERT(        src1->type == GGML_TYPE_F32 ||
                        (src1->type == GGML_TYPE_BF16 && (src0->type == GGML_TYPE_BF16 || src0->type == GGML_TYPE_F8_E4M3)));
     GGML_ASSERT(!ids ||  ids->type == GGML_TYPE_I32);
-    GGML_ASSERT(         dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(         dst->type == GGML_TYPE_F32 ||
+                       ( dst->type == GGML_TYPE_BF16 && (src0->type == GGML_TYPE_BF16 || src0->type == GGML_TYPE_F8_E4M3)));
 
     GGML_TENSOR_BINARY_OP_LOCALS;
 
@@ -963,10 +1080,13 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor 
         GGML_ASSERT(  ids || dst->ne[1] == 1);
         GGML_ASSERT((fusion->x_scale == nullptr && fusion->gate_scale == nullptr) || src0->type == GGML_TYPE_F8_E4M3);
         if (fusion->x_bias) {
-            GGML_ASSERT(fusion->x_bias->type == GGML_TYPE_F32);
+            // F32, or BF16 for a BF16 result without ids and gate (e.g. the residual of MUL_MAT + ADD)
+            GGML_ASSERT(fusion->x_bias->type == GGML_TYPE_F32 ||
+                (fusion->x_bias->type == GGML_TYPE_BF16 && dst->type == GGML_TYPE_BF16 && !ids && !fusion->gate));
             GGML_ASSERT(fusion->x_bias->ne[0] == dst->ne[0]);
             GGML_ASSERT(!ids || fusion->x_bias->ne[1] == src0->ne[2]);
-            fusion_local.x_bias = fusion->x_bias->data;
+            fusion_local.x_bias      = fusion->x_bias->data;
+            fusion_local.x_bias_type = fusion->x_bias->type;
         }
         if (fusion->gate) {
             GGML_ASSERT(fusion->gate->type == src0->type && ggml_are_same_stride(fusion->gate, src0));
@@ -1016,6 +1136,28 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor 
 
     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
 
+    // BF16 and FP8 weights: an F32 or a BF16 src1, an F32 or a BF16 dst
+    const auto launch_bf16_fp8 = [&](const auto * src0_d) {
+        const auto launch = [&](const auto * y, auto * d) {
+            mul_mat_vec_f_cuda(src0_d, y, ids_d, fusion_local, d, ne00, ne01, ncols_dst, s01, stride_col_y, stride_col_dst,
+                ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
+                ne03,              ne3,           s03, s13,              s3,                 ids_stride, prec, ctx.stream());
+        };
+        if (src1->type == GGML_TYPE_BF16) {
+            if (dst->type == GGML_TYPE_BF16) {
+                launch((const nv_bfloat16 *) src1->data, (nv_bfloat16 *) dst->data);
+            } else {
+                launch((const nv_bfloat16 *) src1->data, (float *) dst->data);
+            }
+        } else {
+            if (dst->type == GGML_TYPE_BF16) {
+                launch((const float *) src1->data, (nv_bfloat16 *) dst->data);
+            } else {
+                launch((const float *) src1->data, (float *) dst->data);
+            }
+        }
+    };
+
     switch (src0->type) {
         case GGML_TYPE_F32: {
             const float * src0_d = (const float *) src0->data;
@@ -1030,28 +1172,10 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor 
                 ne03,              ne3,           s03, s13,              s3,                 ids_stride, prec, ctx.stream());
         } break;
         case GGML_TYPE_BF16: {
-            const nv_bfloat16 * src0_d = (const nv_bfloat16 *) src0->data;
-            if (src1->type == GGML_TYPE_BF16) {
-                mul_mat_vec_f_cuda(src0_d, (const nv_bfloat16 *) src1->data, ids_d, fusion_local, dst_d, ne00, ne01, ncols_dst, s01,
-                    stride_col_y, stride_col_dst, ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
-                    ne03,              ne3,           s03, s13,              s3,                 ids_stride, prec, ctx.stream());
-                break;
-            }
-            mul_mat_vec_f_cuda(src0_d, src1_d, ids_d, fusion_local, dst_d, ne00, ne01, ncols_dst, s01, stride_col_y, stride_col_dst,
-                ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
-                ne03,              ne3,           s03, s13,              s3,                 ids_stride, prec, ctx.stream());
+            launch_bf16_fp8((const nv_bfloat16 *) src0->data);
         } break;
         case GGML_TYPE_F8_E4M3: {
-            const ggml_fp8_e4m3_t * src0_d = (const ggml_fp8_e4m3_t *) src0->data;
-            if (src1->type == GGML_TYPE_BF16) {
-                mul_mat_vec_f_cuda(src0_d, (const nv_bfloat16 *) src1->data, ids_d, fusion_local, dst_d, ne00, ne01, ncols_dst, s01,
-                    stride_col_y, stride_col_dst, ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
-                    ne03, ne3, s03, s13, s3, ids_stride, prec, ctx.stream());
-                break;
-            }
-            mul_mat_vec_f_cuda(src0_d, src1_d, ids_d, fusion_local, dst_d, ne00, ne01, ncols_dst, s01, stride_col_y, stride_col_dst,
-                ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
-                ne03, ne3, s03, s13, s3, ids_stride, prec, ctx.stream());
+            launch_bf16_fp8((const ggml_fp8_e4m3_t *) src0->data);
         } break;
         default:
             GGML_ABORT("unsupported type: %s", ggml_type_name(src0->type));
@@ -1126,7 +1250,8 @@ static bool ggml_cuda_mmvf_blackwell_dc_small_rows(const int cc, const int64_t n
         nrows >= 64 && nrows*ne11 <= 4096;
 }
 
-bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, ggml_type type_src1, int cc, int warp_size, int64_t ne11, bool mul_mat_id) {
+bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, ggml_type type_src1, ggml_type type_dst, int cc, int warp_size, int64_t ne11,
+        bool mul_mat_id, int64_t nchannels_y) {
     const ggml_type type_src0 = src0->type;
     const int64_t * src0_ne = src0->ne;
     const size_t * src0_nb = src0->nb;
@@ -1144,8 +1269,8 @@ bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, ggml_type type_src1, in
         return false;
     }
 
-    // MMVF reads a BF16 src1 only for BF16 and FP8 weights
-    if (type_src1 == GGML_TYPE_BF16 && type_src0 != GGML_TYPE_BF16 && type_src0 != GGML_TYPE_F8_E4M3) {
+    // MMVF reads a BF16 src1 and writes a BF16 dst only for BF16 and FP8 weights
+    if ((type_src1 == GGML_TYPE_BF16 || type_dst == GGML_TYPE_BF16) && type_src0 != GGML_TYPE_BF16 && type_src0 != GGML_TYPE_F8_E4M3) {
         return false;
     }
 
@@ -1161,6 +1286,23 @@ bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, ggml_type type_src1, in
                 return ne11 <= MMVF_MAX_BATCH_SIZE;
             default:
                 return false;
+        }
+    }
+
+    const bool src0_small = (src0_ne[1] <= 512 || src0_ne[2]*src0_ne[3] == 1);
+    const bool src0_mmf   = src0_small && ggml_cuda_should_use_mmf(type_src0, cc, warp_size, src0_ne, src0_nb, ne11, /*mul_mat_id =*/ false);
+
+    // MMF uses 32 rows per block, so a matrix with few rows leaves most SMs idle: with a long K, MMVF (one block per row) is faster at small batch sizes while rows x batch is small relative to the SM count
+    // F32 only when src0 and src1 are 2D, because the budget does not count channels
+    if (GGML_CUDA_CC_IS_NVIDIA(cc) && src0_mmf && src0_ne[0] >= 1024 &&
+            (type_src0 == GGML_TYPE_BF16 || (type_src0 == GGML_TYPE_F32 && src0_ne[2]*src0_ne[3] == 1 && nchannels_y == 1))) {
+        const bool    blackwell = cc >= GGML_CUDA_CC_BLACKWELL;
+        const int     nsm       = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
+        // F32 MMF runs as TF32 at half the BF16 MMA rate, so F32 keeps the 8-column limit below cc 12.0 too (measured on an RTX 3090 Ti)
+        const int64_t max_ncols = (blackwell || type_src0 == GGML_TYPE_F32) ? MMVF_MAX_BATCH_SIZE : 5;
+        const int64_t max_k     = blackwell ? 6144 : 4096;
+        if (ne11 <= max_ncols && src0_ne[1]*ne11*256 <= nsm*std::min(src0_ne[0], max_k)) {
+            return true;
         }
     }
 
@@ -1186,12 +1328,11 @@ bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, ggml_type type_src1, in
             return ne11 <= MMVF_MAX_BATCH_SIZE;
         case GGML_TYPE_F16:
             if (GGML_CUDA_CC_IS_NVIDIA(cc)) {
-                const bool src0_small = (src0_ne[1] <= 512 || src0_ne[2]*src0_ne[3] == 1);
                 if (src0_small && ggml_cuda_mmvf_blackwell_dc_small_rows(cc, src0_ne[1], ne11)) {
                     return true;
                 }
                 // MMF needs full row tiles, for other row counts MMVF still beats cuBLAS at small batch size
-                if (src0_small && !ggml_cuda_should_use_mmf(type_src0, cc, warp_size, src0_ne, src0_nb, ne11, /*mul_mat_id =*/ false)) {
+                if (src0_small && !src0_mmf) {
                     return ne11 <= MMVF_MAX_BATCH_SIZE;
                 }
                 if (ampere_mma_available(cc)) {
@@ -1222,25 +1363,12 @@ bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, ggml_type type_src1, in
             return ne11 <= MMVF_MAX_BATCH_SIZE;
         case GGML_TYPE_BF16:
             if (GGML_CUDA_CC_IS_NVIDIA(cc)) {
-                const bool src0_small = (src0_ne[1] <= 512 || src0_ne[2]*src0_ne[3] == 1);
                 if (src0_small && ggml_cuda_mmvf_blackwell_dc_small_rows(cc, src0_ne[1], ne11)) {
                     return true;
                 }
                 // MMF needs full row tiles, for other row counts MMVF still beats cuBLAS at small batch size
-                if (src0_small && !ggml_cuda_should_use_mmf(type_src0, cc, warp_size, src0_ne, src0_nb, ne11, /*mul_mat_id =*/ false)) {
+                if (src0_small && !src0_mmf) {
                     return ne11 <= MMVF_MAX_BATCH_SIZE;
-                }
-                // MMF tiles 32 rows per block, so a matrix of few rows leaves most SMs idle while MMVF runs a block
-                // per row: with a long enough K, MMVF wins for the small batches of speculative decoding as long as
-                // its work (rows x batch) stays small relative to the SM count, with a budget that grows with K
-                if (src0_small && src0_ne[0] >= 1024) {
-                    const bool    blackwell = cc >= GGML_CUDA_CC_BLACKWELL;
-                    const int     nsm       = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
-                    const int64_t max_ncols = blackwell ? MMVF_MAX_BATCH_SIZE : 5;
-                    const int64_t max_k     = blackwell ? 6144 : 4096;
-                    if (ne11 <= max_ncols && src0_ne[1]*ne11*256 <= nsm*std::min(src0_ne[0], max_k)) {
-                        return true;
-                    }
                 }
                 if (ampere_mma_available(cc)) {
                     return src0_small && ne11 == 1;

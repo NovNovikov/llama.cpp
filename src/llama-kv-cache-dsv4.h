@@ -54,6 +54,9 @@ public:
 
     const std::vector<int32_t> & get_table(llama_seq_id seq_id) const { return table[seq_id]; }
 
+    // whether no other sequence maps the page
+    bool is_exclusive(uint32_t page) const { return owners[page].count() == 1; }
+
     void state_write(llama_io_write_i & io) const;
     void state_read (llama_io_read_i  & io);
 
@@ -203,6 +206,7 @@ public:
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
     void seq_keep(llama_seq_id seq_id)                                                          override;
+    void seq_wipe(llama_seq_id seq_id)                                                          override;
     void seq_add (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, llama_pos shift) override;
     void seq_div (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, int d) override;
 
@@ -234,6 +238,9 @@ public:
     void update_rs_for_ubatches(const std::vector<llama_ubatch> & ubatches);
 
     uint32_t get_n_seq_max() const;
+
+    // positions of the next batch at which the state of a sequence is read (llama_batch_allocr::state_reads), per sequence
+    std::vector<std::vector<llama_pos>> state_reads;
 
     // unified compressed caches: the row pools, nullptr in the per-sequence stream layout
     const llama_dsv4_row_pool * get_csa_pool() const;
@@ -500,6 +507,8 @@ public:
 
     const std::vector<llama_pos> & get_output_pos() const;
     const std::vector<llama_pos> & get_p_min() const;
+    // per sequence, the positions inside this batch at which its state is read (the prune keeps the rows before them)
+    const std::vector<std::vector<llama_pos>> & get_state_reads() const { return state_reads; }
 
     uint32_t get_n_rs_seq() const;
 
@@ -542,4 +551,5 @@ private:
 
     std::vector<llama_pos> output_pos;
     std::vector<llama_pos> p_min;
+    std::vector<std::vector<llama_pos>> state_reads;
 };

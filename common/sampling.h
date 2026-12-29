@@ -3,6 +3,7 @@
 #include "llama.h"
 
 #include "common.h"
+#include "spec-tree.h"
 
 #include <string>
 #include <vector>
@@ -48,6 +49,8 @@ void                    common_sampler_accept(struct common_sampler * gsmpl, lla
 void                    common_sampler_reset (struct common_sampler * gsmpl);
 struct common_sampler * common_sampler_clone (struct common_sampler * gsmpl);
 void                    common_sampler_copy  (const struct common_sampler * src, struct common_sampler * dst);
+// like common_sampler_copy, but dst keeps its own rejection-sampling rng; returns true when src->rng != dst->rng
+bool                    common_sampler_copy_keep_rng(const struct common_sampler * src, struct common_sampler * dst);
 
 // arguments can be nullptr to skip printing
 void common_perf_print(const struct llama_context * ctx, const struct common_sampler * gsmpl);
@@ -67,6 +70,11 @@ bool common_gpu_argmax_ok(const struct llama_sampler * chain);
 
 // greedy chains without biases or penalties can take their token from the device argmax (false with GGML_DISABLE_AUTO_GPU_SAMPLE=1)
 bool common_sampler_gpu_argmax_eligible(const struct common_sampler * gsmpl);
+
+// LLAMA_LOGITS_BSUM=1 (default off): tell ctx whether the chain of seq_id draws from the device block sums (plain temp 1
+// dist chain on the raw draw path), so only its graphs compute them; call once when a request sets its chain up
+// (gsmpl nullptr: no chain). Returns the flag; does nothing and returns false when LLAMA_LOGITS_BSUM is unset.
+bool common_sampler_attach_logits_bsum(const struct common_sampler * gsmpl, struct llama_context * ctx, llama_seq_id seq_id);
 
 // whether the device argmax is on at all (false with GGML_DISABLE_AUTO_GPU_SAMPLE=1)
 bool common_gpu_argmax_enabled();
@@ -116,21 +124,42 @@ struct common_sampler_ids_only_scope {
 // requires: idxs.size() == draft.size() + 1
 //
 // returns at least 1 token, up to idxs.size()
+// With check_nonfinite, a bad sample instead returns an empty vector. Discard the sampler and sequence in that case.
 //
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, bool grammar_first = false);
+std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, bool grammar_first, bool check_nonfinite);
+
+// true if the chain's last sampler remembers the token it drew itself (Mirostat 1 and 2, adaptive-p). Rejection sampling
+// may emit another token than that one, so these chains are verified by matching: every emitted token is the chain's own draw.
+// LLAMA_SPEC_STATEFUL_MATCH=0: always false (old behaviour)
+bool common_sampler_draw_has_history(const common_params_sampling & params);
 
 // as above, but verifies by rejection sampling; draft_q holds the draft's candidates per token
+// a chain with common_sampler_draw_has_history is verified by matching instead
 std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<std::vector<llama_token_data>> & draft_q, bool grammar_first = false);
+std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<std::vector<llama_token_data>> & draft_q, bool grammar_first, bool check_nonfinite);
+
+// verifies a draft tree whose node i is at batch index idx0 + i, see common_draft_tree
+//
+// path gets the batch entries to keep, relative to idx0: the root and the accepted nodes, one per returned token
+// entropy (optional) gets the entropy of the target distribution of every returned token
+std::vector<llama_token> common_sampler_sample_and_accept_tree(struct common_sampler * gsmpl, struct llama_context * ctx, int idx0, const common_draft_tree & tree, std::vector<int32_t> & path, std::vector<float> * entropy = nullptr, bool grammar_first = false, bool check_nonfinite = false);
+
+// entropy of the distribution that the last token was sampled from
+float common_sampler_entropy(const struct common_sampler * gsmpl);
 
 // assume idxs == [ 0, 1, 2, ..., draft.size() ]
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const llama_tokens & draft, bool grammar_first = false);
 
 uint32_t common_sampler_get_seed(const struct common_sampler * gsmpl);
 
-// force the reasoning budget sampler (if any) to begin forcing its end sequence now.
+// Request the reasoning end sequence at the first complete UTF-8 boundary, if counting.
 bool common_sampler_reasoning_budget_force(struct common_sampler * gsmpl);
 
 // helpers
+
+// Check the current candidates before the next sample replaces them.
+bool common_sampler_sampled_nonfinite(common_sampler * smpl);
 
 // access the internal list of current candidate tokens
 // if do_sort == true, the candidates are guaranteed to be sorted afterwards (in descending order of probability)

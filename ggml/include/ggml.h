@@ -1,7 +1,7 @@
 #pragma once
 
 #ifdef GGML_SHARED
-#    if defined(_WIN32) && !defined(__MINGW32__)
+#    if defined(_WIN32) && !defined(__MINGW32__) && !defined(GGML_IS_DEVICE_COMPILE)
 #        ifdef GGML_BUILD
 #            define GGML_API __declspec(dllexport) extern
 #        else
@@ -269,8 +269,12 @@ extern "C" {
         GGML_TYPE_IQ1_XS   = 64, // 1.4375 bpw, 1024-entry grid
         GGML_TYPE_IQ1_XXS  = 65, // 1.3125 bpw,  512-entry grid
         GGML_TYPE_IQ1_XXXS = 66, // 1.1875 bpw,  256-entry grid
-        GGML_TYPE_COUNT   = 67,
         GGML_TYPE_F8_E4M3 = 43,
+        GGML_TYPE_Q4_U    = 44, // runtime only: Q4_K blocks with one scale and one min, 134 bytes per 256 values, whole matrices of 16*n rows.
+                                // u4 q - 8 [row/16][block][values 64*j..][8 rows][4]{row, row + 8 (2 x 4 bytes of values 0-15 | 32-47), same for 16-31 | 48-63},
+                                // then {f16 d, f16 dmin} [row/16][block][row%16], then {u8 m, u8 s} [row/16][block][row%16]: w = d*s*q - dmin*m
+        GGML_TYPE_PTQ1_0  = 143, // ternary, group 128
+        GGML_TYPE_COUNT   = 144,
     };
 
     // [TAG_GGML_PREC]
@@ -333,6 +337,7 @@ extern "C" {
         GGML_FTYPE_MOSTLY_IQ1_XXS  = 41, // except 1d tensors
         GGML_FTYPE_MOSTLY_IQ1_XXXS = 42, // except 1d tensors
         GGML_FTYPE_MOSTLY_F8_E4M3 = 29, // except 1d tensors
+        GGML_FTYPE_MOSTLY_PTQ1_0  = 129, // except 1d tensors
     };
 
     // available tensor operations:
@@ -684,6 +689,22 @@ extern "C" {
     GGML_API void *  ggml_get_mem_buffer     (const struct ggml_context * ctx);
     GGML_API size_t  ggml_get_mem_size       (const struct ggml_context * ctx);
     GGML_API size_t  ggml_get_max_tensor_size(const struct ggml_context * ctx);
+
+    // type of the results of the ops that compute new activations, for now only MUL_MAT and MUL_MAT_ID
+    // ggml_conv_1d, ggml_conv_2d, ggml_conv_3d and their _dw variants are built on MUL_MAT, so their results follow it too
+    // GGML_TYPE_F32 (default) or GGML_TYPE_BF16; to keep one op in F32, set F32 before it and set the type back after it
+    // not every backend supports a BF16 result or every op that reads one: check with ggml_backend_dev_supports_op before using BF16
+    GGML_API void           ggml_set_compute_type(struct ggml_context * ctx, enum ggml_type type);
+    GGML_API enum ggml_type ggml_get_compute_type(const struct ggml_context * ctx);
+
+    // change the result type of one MUL_MAT or MUL_MAT_ID op to GGML_TYPE_F32 or GGML_TYPE_BF16, for example to keep the logits in F32 in a context whose compute type is BF16:
+    //
+    //   struct ggml_tensor * logits = ggml_mul_mat(ctx, output, cur); // BF16 result
+    //   ggml_set_type(logits, GGML_TYPE_F32);                         // F32 result
+    //
+    // call it right after creating the op, before the result is used as an input: later ops take their types when they are created
+    // the result must not have memory yet (no_alloc context) and must not be a view
+    GGML_API void ggml_set_type(struct ggml_tensor * tensor, enum ggml_type type);
 
     GGML_API struct ggml_tensor * ggml_new_tensor(
             struct ggml_context * ctx,
@@ -1388,6 +1409,7 @@ extern "C" {
     // map:   I32 [n_expert, n_layer], the slot of each expert of each layer, -1 if not cached (updated in place)
     // state: I32 [8 + 3*n_slots], eviction state of the slots of the cache (updated in place)
     // banks: the cached experts, [ne0, ne1, n_slots + 1] each (updated in place)
+    //        with a CPU share they have more slots, the zero slots of the misses left to the CPU (not touched here)
     // host:  device-accessible pointers to the experts of layer il in host memory, with the layout of the banks
     // the missing experts get a slot (the least recently used one, approximated with a CLOCK) and are copied from host memory
     // result: I32 [n_expert_used, n_tokens] slots of the selected experts, then the copied experts; ggml_view_2d(ctx, res, n_expert_used, n_tokens, res->nb[1], 0) gives the ids for ggml_mul_mat_id with a bank
@@ -2356,6 +2378,18 @@ extern "C" {
             struct ggml_tensor * a,
             bool                 causal);
 
+    // the positions of a cache of several sequences: row q_seq[q_idx] of k_pos holds the keys of the cells for the
+    //   sequence of query q_idx (the cell position, negative for empty cells and for the cells of other sequences), so
+    //   that the causal attention without a mask is the causal mask of each sequence
+    //   k_pos: [n_kv,    n_rows] I32
+    //   q_pos: [n_batch, 1     ] I32, position of each query
+    //   q_seq: [n_batch, 1     ] I32, row of k_pos of each query, in [0, n_rows); q has ne3 == 1
+    GGML_API void ggml_flash_attn_ext_banded_set_pos_seq(
+            struct ggml_tensor * a,
+            struct ggml_tensor * k_pos,
+            struct ggml_tensor * q_pos,
+            struct ggml_tensor * q_seq);
+
     // same as ggml_flash_attn_ext, but each q slice attends to its own list of K/V rows
     // q:       [n_embd_k, n_batch, n_head,    ne3]
     // k:       [n_embd_k, n_rows,  n_head_kv, 1  ] shared by all q slices
@@ -2419,6 +2453,7 @@ extern "C" {
             struct ggml_tensor  * d,
             bool                  masked);
 
+    // sx is F32, F16 or BF16, the result has the type of sx
     GGML_API struct ggml_tensor * ggml_ssm_conv(
             struct ggml_context * ctx,
             struct ggml_tensor  * sx,
@@ -2543,6 +2578,8 @@ extern "C" {
     //   g     : [1, H_v, n_tokens, n_seqs] (scalar gate) or [S_v, H_v, n_tokens, n_seqs] (KDA)
     //   beta  : [1, H_v, n_tokens, n_seqs]
     //   state : [S_v, S_v, H_v, n_seqs] -- initial recurrent state s0
+    //
+    // q, k and v are F32 or BF16 (one type for the three), the other inputs and the output are F32
     //
     // the output packs the attention scores [S_v, H_v, n_tokens, n_seqs] followed by the final state [S_v, S_v, H_v, n_seqs]
     //
@@ -2669,6 +2706,19 @@ extern "C" {
             struct ggml_tensor  * score,
             struct ggml_tensor  * blocks,
             struct ggml_tensor  * extra);
+
+    // the same selection over an all-zero mask, one bit per cell: I32 [n_kv/32, top_k->ne[1..3]], bit c%32 of word c/32 is set when
+    // cell c is kept. Only for the mask argument of ggml_flash_attn_ext (see there), ROCm backend only
+    GGML_API struct ggml_tensor * ggml_top_k_mask_bits(
+            struct ggml_context * ctx,
+            int64_t               n_kv,
+            struct ggml_tensor  * top_k,
+            struct ggml_tensor  * score,
+            struct ggml_tensor  * blocks,
+            struct ggml_tensor  * extra);
+
+    // true if mask is a bit mask over the cells of k (as opposed to the I32 position mask)
+    GGML_API bool ggml_flash_attn_ext_mask_is_bits(const struct ggml_tensor * mask, const struct ggml_tensor * k);
 
     // custom operators
 
